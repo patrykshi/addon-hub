@@ -87,6 +87,37 @@ export function parseFirestoreProfileDoc(
     }
   }
 
+  const rawCatalogs: Array<{
+    addonUrl: string;
+    type: string;
+    id: string;
+    name?: string;
+    mode?: string;
+    mergeGroup?: string;
+  }> = [];
+  const catalogValues = fields.catalogs?.arrayValue?.values;
+  if (Array.isArray(catalogValues)) {
+    for (const entry of catalogValues) {
+      const mapFields = entry.mapValue?.fields;
+      if (!mapFields) continue;
+      const addonUrl = readString(mapFields.addonUrl);
+      const type = readString(mapFields.type);
+      const id = readString(mapFields.id);
+      if (!addonUrl || !type || !id) continue;
+      const name = readString(mapFields.name);
+      const mode = readString(mapFields.mode);
+      const mergeGroup = readString(mapFields.mergeGroup);
+      rawCatalogs.push({
+        addonUrl,
+        type,
+        id,
+        name,
+        mode,
+        mergeGroup,
+      });
+    }
+  }
+
   const config = sanitizeConfig({
     addons: rawAddons,
     resolutions: rawResolutions,
@@ -94,6 +125,8 @@ export function parseFirestoreProfileDoc(
     languageMode: readString(fields.languageMode),
     strictMetaMatch: readBoolean(fields.strictMetaMatch),
     timeoutMs: readNumber(fields.timeoutMs),
+    catalogs: rawCatalogs,
+    catalogPageSize: readNumber(fields.catalogPageSize),
   });
 
   return { name: profileName, config };

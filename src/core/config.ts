@@ -2,6 +2,19 @@ export type ResolutionKey = '2160p' | '1080p' | '720p' | '480p';
 
 export type LanguageMode = 'prioritize_ptbr' | 'only_ptbr' | 'none';
 
+export type CatalogDisplayMode = 'home' | 'search_only';
+
+export interface CatalogRule {
+  addonUrl: string;
+  type: string;
+  id: string;
+  name: string;
+  mode: CatalogDisplayMode;
+  mergeGroup?: string;
+}
+
+export const DEFAULT_CATALOG_PAGE_SIZE = 20;
+
 export interface AddonEntry {
   url: string;
   name: string;
@@ -16,6 +29,8 @@ export interface StreamHubConfig {
   strictMetaMatch: boolean;
   timeoutMs: number;
   tmdbApiKey?: string;
+  catalogs?: CatalogRule[];
+  catalogPageSize?: number;
 }
 
 export interface AddonPreset {
@@ -171,10 +186,29 @@ export function getAddonStreamEndpoint(manifestUrl: string, type: string, id: st
   return `${cleanBaseUrl}/stream/${encodeURIComponent(type)}/${cleanId}.json${querySuffix}`;
 }
 
+export function getAddonCatalogEndpoint(
+  manifestUrl: string,
+  type: string,
+  id: string,
+  extraSegment?: string,
+): string {
+  const normalized = normalizeManifestUrl(manifestUrl);
+  const qIndex = normalized.indexOf('?');
+  const baseWithoutQuery = qIndex >= 0 ? normalized.slice(0, qIndex) : normalized;
+  const querySuffix = qIndex >= 0 ? normalized.slice(qIndex) : '';
+  const cleanBaseUrl = baseWithoutQuery.replace(/\/manifest\.json$/i, '').replace(/\/+$/, '');
+  const cleanId = id.replace(/\.json$/i, '');
+  const cleanExtra = (extraSegment || '').replace(/\.json$/i, '').replace(/^\/+|\/+$/g, '');
+  const extraPart = cleanExtra ? `/${cleanExtra}` : '';
+  return `${cleanBaseUrl}/catalog/${encodeURIComponent(type)}/${encodeURIComponent(cleanId)}${extraPart}.json${querySuffix}`;
+}
+
 export function swapPipeEncoding(url: string): string | null {
   const streamIdx = url.indexOf('/stream/');
-  const prefix = streamIdx >= 0 ? url.slice(0, streamIdx) : url;
-  const suffix = streamIdx >= 0 ? url.slice(streamIdx) : '';
+  const catalogIdx = url.indexOf('/catalog/');
+  const splitIdx = streamIdx >= 0 ? streamIdx : catalogIdx;
+  const prefix = splitIdx >= 0 ? url.slice(0, splitIdx) : url;
+  const suffix = splitIdx >= 0 ? url.slice(splitIdx) : '';
 
   if (prefix.includes('%7C') || prefix.includes('%7c')) {
     return `${prefix.replace(/%7C/gi, '|')}${suffix}`;
@@ -281,7 +315,57 @@ export function sanitizeConfig(input: Partial<StreamHubConfig> | unknown): Strea
 
   const tmdbApiKey = typeof raw.tmdbApiKey === 'string' ? raw.tmdbApiKey.trim() : '';
 
-  return {
+  const rawCatalogs = Array.isArray(raw.catalogs) ? raw.catalogs : [];
+  const seenCatalogKeys = new Set<string>();
+  const catalogs: CatalogRule[] = [];
+
+  for (const item of rawCatalogs) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const rawAddonUrl = typeof obj.addonUrl === 'string' ? obj.addonUrl.trim() : '';
+    const type = typeof obj.type === 'string' ? obj.type.trim().slice(0, 32) : '';
+    const id = typeof obj.id === 'string' ? obj.id.trim().slice(0, 128) : '';
+    if (!rawAddonUrl || !type || !id) continue;
+
+    let normalizedAddonUrl = '';
+    try {
+      normalizedAddonUrl = normalizeManifestUrl(rawAddonUrl);
+    } catch {
+      continue;
+    }
+
+    const dedupeKey = `${normalizedAddonUrl}::${type}::${id}`;
+    if (seenCatalogKeys.has(dedupeKey)) continue;
+    seenCatalogKeys.add(dedupeKey);
+
+    const rawName = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : id;
+    const name = rawName.slice(0, 60);
+    const mode: CatalogDisplayMode = obj.mode === 'search_only' ? 'search_only' : 'home';
+    const rawMergeGroup = typeof obj.mergeGroup === 'string' ? obj.mergeGroup.trim().slice(0, 60) : '';
+
+    const rule: CatalogRule = {
+      addonUrl: normalizedAddonUrl,
+      type,
+      id,
+      name,
+      mode,
+    };
+    if (rawMergeGroup) {
+      rule.mergeGroup = rawMergeGroup;
+    }
+    catalogs.push(rule);
+    if (catalogs.length >= 60) break;
+  }
+
+  let catalogPageSize: number | undefined;
+  if (typeof raw.catalogPageSize === 'number' && Number.isFinite(raw.catalogPageSize)) {
+    const clamped = Math.min(50, Math.max(10, Math.round(raw.catalogPageSize)));
+    if (clamped !== DEFAULT_CATALOG_PAGE_SIZE) {
+      catalogPageSize = clamped;
+    }
+  }
+
+  const result: StreamHubConfig = {
     addons,
     resolutions,
     allowUnknownRes,
@@ -290,6 +374,13 @@ export function sanitizeConfig(input: Partial<StreamHubConfig> | unknown): Strea
     timeoutMs,
     tmdbApiKey,
   };
+  if (catalogs.length > 0) {
+    result.catalogs = catalogs;
+  }
+  if (catalogPageSize !== undefined) {
+    result.catalogPageSize = catalogPageSize;
+  }
+  return result;
 }
 
 function isDefaultResolutions(resolutions: ResolutionKey[]): boolean {
@@ -311,6 +402,20 @@ function expandAddonUrl(shortUrl: string): string {
 
 export function encodeConfigBase64Url(config: StreamHubConfig): string {
   const sanitized = sanitizeConfig(config);
+  const addonIndexByUrl = new Map<string, number>();
+  sanitized.addons.forEach((item, idx) => addonIndexByUrl.set(item.url, idx));
+
+  const compactCatalogs =
+    sanitized.catalogs && sanitized.catalogs.length > 0
+      ? sanitized.catalogs.map((cat) => {
+          const addonRef = addonIndexByUrl.get(cat.addonUrl) ?? compactAddonUrl(cat.addonUrl);
+          const modeCode = cat.mode === 'search_only' ? 's' : 'h';
+          return cat.mergeGroup
+            ? [addonRef, cat.type, cat.id, cat.name, modeCode, cat.mergeGroup]
+            : [addonRef, cat.type, cat.id, cat.name, modeCode];
+        })
+      : undefined;
+
   // Schema v2 minificado: remove `logo`, usa chaves de 1 letra e omite defaults
   const compact: Record<string, unknown> = {
     v: 2,
@@ -321,6 +426,8 @@ export function encodeConfigBase64Url(config: StreamHubConfig): string {
     s: sanitized.strictMetaMatch === DEFAULT_CONFIG.strictMetaMatch ? undefined : sanitized.strictMetaMatch ? 1 : 0,
     t: sanitized.timeoutMs === DEFAULT_CONFIG.timeoutMs ? undefined : sanitized.timeoutMs,
     k: sanitized.tmdbApiKey || undefined,
+    c: compactCatalogs,
+    p: sanitized.catalogPageSize,
   };
   const json = JSON.stringify(compact);
   const bytes = new TextEncoder().encode(json);
@@ -352,6 +459,8 @@ export function decodeConfigBase64Url(encoded?: string): StreamHubConfig {
         s?: unknown;
         t?: unknown;
         k?: unknown;
+        c?: unknown;
+        p?: unknown;
       };
 
       const expandedAddons: Array<{ url: string; name?: string }> = [];
@@ -374,6 +483,35 @@ export function decodeConfigBase64Url(encoded?: string): StreamHubConfig {
         }
       }
 
+      const expandedCatalogs: CatalogRule[] = [];
+      if (Array.isArray(v2.c)) {
+        for (const entry of v2.c) {
+          if (!Array.isArray(entry) || entry.length < 4) continue;
+          const addonRef = entry[0];
+          let resolvedAddonUrl = '';
+          if (typeof addonRef === 'number' && Number.isInteger(addonRef) && expandedAddons[addonRef]) {
+            resolvedAddonUrl = expandedAddons[addonRef].url;
+          } else if (typeof addonRef === 'string' && addonRef.trim()) {
+            try {
+              resolvedAddonUrl = expandAddonUrl(addonRef);
+            } catch {
+              continue;
+            }
+          }
+          if (!resolvedAddonUrl) continue;
+          if (typeof entry[1] !== 'string' || typeof entry[2] !== 'string') continue;
+
+          expandedCatalogs.push({
+            addonUrl: resolvedAddonUrl,
+            type: entry[1],
+            id: entry[2],
+            name: typeof entry[3] === 'string' && entry[3].trim() ? entry[3] : entry[2],
+            mode: entry[4] === 's' ? 'search_only' : 'home',
+            ...(typeof entry[5] === 'string' && entry[5].trim() ? { mergeGroup: entry[5].trim() } : {}),
+          });
+        }
+      }
+
       return sanitizeConfig({
         addons: expandedAddons,
         resolutions: Array.isArray(v2.r) ? v2.r : [...DEFAULT_CONFIG.resolutions],
@@ -384,6 +522,8 @@ export function decodeConfigBase64Url(encoded?: string): StreamHubConfig {
           v2.s === undefined ? DEFAULT_CONFIG.strictMetaMatch : Boolean(v2.s),
         timeoutMs: typeof v2.t === 'number' ? v2.t : DEFAULT_CONFIG.timeoutMs,
         tmdbApiKey: typeof v2.k === 'string' ? v2.k : DEFAULT_CONFIG.tmdbApiKey,
+        catalogs: expandedCatalogs,
+        catalogPageSize: typeof v2.p === 'number' ? v2.p : undefined,
       });
     }
 

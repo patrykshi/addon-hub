@@ -18,11 +18,14 @@ import {
   type AddonPreset,
 } from '../core/config.ts';
 
+import type { UpstreamCatalogDescriptor } from '../core/manifestParser.ts';
+
 export interface AddonProbeState {
   status: 'checking' | 'active' | 'inactive';
   manifestName?: string;
   logo?: string;
   version?: string;
+  catalogs?: UpstreamCatalogDescriptor[];
   error?: string;
   latencyMs?: number;
 }
@@ -159,12 +162,12 @@ export const AddonManager: React.FC<AddonManagerProps> = ({
     <section
       id="addons"
       aria-labelledby="addons-heading"
-      className="rounded-xl border border-white/[0.08] bg-[#111723] p-5 sm:p-6"
+      className="rounded-xl border border-white/[0.08] bg-[#10151F] p-5 sm:p-6"
     >
       <div className="border-b border-white/[0.07] pb-4">
-        <div className="flex items-center justify-between gap-4">
-          <h2 id="addons-heading" className="text-lg font-semibold text-white">
-            01. Addons Upstream
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 id="addons-heading" className="text-base font-semibold text-white">
+            Conexões e Atalhos
           </h2>
           <div className="flex items-center gap-3 shrink-0">
             {addons.length > 0 && (
@@ -186,8 +189,8 @@ export const AddonManager: React.FC<AddonManagerProps> = ({
             </span>
           </div>
         </div>
-        <p className="mt-1 text-sm text-slate-400">
-          Adicione as URLs de manifest.json para verificar disponibilidade, imagem e nome próprio de cada addon.
+        <p className="mt-1 text-xs text-slate-400">
+          Escolha um atalho popular ou cole a URL de qualquer manifest.json compatível com Stremio.
         </p>
       </div>
 
@@ -359,7 +362,7 @@ export const AddonManager: React.FC<AddonManagerProps> = ({
                         {/* Símbolo de status: Ativo / Inativo / Verificando */}
                         {status === 'active' && (
                           <span
-                            className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 whitespace-nowrap"
+                            className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-400 whitespace-nowrap"
                             title={
                               probe?.latencyMs !== undefined
                                 ? `Manifesto acessível (${probe.latencyMs} ms)`
@@ -370,6 +373,7 @@ export const AddonManager: React.FC<AddonManagerProps> = ({
                             <span>Ativo</span>
                             {probe?.version && (
                               <span className="font-mono text-[11px] text-slate-500">
+                                {' '}
                                 v{probe.version}
                               </span>
                             )}
@@ -378,13 +382,14 @@ export const AddonManager: React.FC<AddonManagerProps> = ({
 
                         {status === 'inactive' && (
                           <span
-                            className="inline-flex items-center gap-1 text-xs font-medium text-red-400 whitespace-nowrap"
+                            className="inline-flex items-center gap-1.5 text-xs font-medium text-red-400 whitespace-nowrap"
                             title={probe?.error || 'Não foi possível carregar o manifest.json'}
                           >
                             <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                             <span>Inativo</span>
                             {probe?.error && (
                               <span className="text-[11px] text-red-300/80">
+                                {' '}
                                 ({probe.error})
                               </span>
                             )}
@@ -392,7 +397,7 @@ export const AddonManager: React.FC<AddonManagerProps> = ({
                         )}
 
                         {status === 'checking' && (
-                          <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-400 whitespace-nowrap">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 whitespace-nowrap">
                             <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
                             <span>Verificando...</span>
                           </span>
@@ -459,7 +464,7 @@ export const AddonManager: React.FC<AddonManagerProps> = ({
                     >
                       {status === 'inactive' && (
                         <p className="text-xs text-amber-300/90">
-                          Addon inativo{probe?.error ? ` (${probe.error})` : ''}. Atualize a URL HTTPS abaixo e salve para reverificar automaticamente.
+                          Addon inativo{probe?.error ? ` (${probe.error})` : ''}. Atualize o endereço HTTPS abaixo e salve para reverificar automaticamente.
                         </p>
                       )}
 

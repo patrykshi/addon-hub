@@ -59,13 +59,13 @@ export const FilterSettings: React.FC<FilterSettingsProps> = ({ config, onChange
     <section
       id="filtros"
       aria-labelledby="filters-heading"
-      className="rounded-xl border border-white/[0.08] bg-[#111723] p-5 sm:p-6"
+      className="rounded-xl border border-white/[0.08] bg-[#10151F] p-5 sm:p-6"
     >
       <div className="border-b border-white/[0.07] pb-4">
-        <h2 id="filters-heading" className="text-lg font-semibold text-white">
-          02. Filtros e Motor Anti-Mismatch
+        <h2 id="filters-heading" className="text-base font-semibold text-white">
+          Regras de Qualidade e Idioma
         </h2>
-        <p className="mt-1 text-sm text-slate-400">
+        <p className="mt-1 text-xs text-slate-400">
           Defina resoluções permitidas, prioridade de áudio PT-BR e validação estrita de metadados.
         </p>
       </div>

@@ -78,6 +78,32 @@ function buildSanitizedProfilePayload(name: string, config: StreamHubConfig) {
     return entry;
   });
 
+  const boundedCatalogs = (sanitized.catalogs || []).slice(0, 60).map((cat) => {
+    const entry: {
+      addonUrl: string;
+      type: string;
+      id: string;
+      name: string;
+      mode: 'home' | 'search_only';
+      mergeGroup?: string;
+    } = {
+      addonUrl: clampString(cat.addonUrl, 2048),
+      type: clampString(cat.type, 32) || 'movie',
+      id: clampString(cat.id, 128),
+      name: clampString(cat.name || cat.id, 60) || cat.id,
+      mode: cat.mode === 'search_only' ? 'search_only' : 'home',
+    };
+    if (cat.mergeGroup && cat.mergeGroup.trim()) {
+      entry.mergeGroup = clampString(cat.mergeGroup, 60);
+    }
+    return entry;
+  });
+
+  const catalogPageSize = Math.min(
+    50,
+    Math.max(10, Math.round(sanitized.catalogPageSize ?? 20)),
+  );
+
   return {
     name: cleanName,
     addons: boundedAddons,
@@ -86,6 +112,8 @@ function buildSanitizedProfilePayload(name: string, config: StreamHubConfig) {
     languageMode: sanitized.languageMode,
     strictMetaMatch: Boolean(sanitized.strictMetaMatch),
     timeoutMs: Math.min(30000, Math.max(1000, Math.round(sanitized.timeoutMs || 6500))),
+    catalogs: boundedCatalogs,
+    catalogPageSize,
     tmdbApiKey: clampString(sanitized.tmdbApiKey || '', 128),
   };
 }
@@ -198,6 +226,8 @@ export function subscribeUserProfiles(
           languageMode: data.languageMode,
           strictMetaMatch: data.strictMetaMatch,
           timeoutMs: data.timeoutMs,
+          catalogs: data.catalogs,
+          catalogPageSize: data.catalogPageSize,
         });
 
         return {
@@ -242,6 +272,8 @@ export async function fetchSingleProfile(profileId: string): Promise<SavedProfil
         languageMode: data.languageMode,
         strictMetaMatch: data.strictMetaMatch,
         timeoutMs: data.timeoutMs,
+        catalogs: data.catalogs,
+        catalogPageSize: data.catalogPageSize,
       }),
       createdAtMs: toMillis(data.createdAt),
       updatedAtMs: toMillis(data.updatedAt),

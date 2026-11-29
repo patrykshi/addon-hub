@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   decodeConfigBase64Url,
   encodeConfigBase64Url,
+  getAddonCatalogEndpoint,
   getAddonStreamEndpoint,
   normalizeManifestUrl,
   prepareUpdatedAddonEntry,
@@ -201,3 +202,58 @@ test('prepareUpdatedAddonEntry updates HTTPS URL, prevents duplicates, and clear
     /já está na sua lista/,
   );
 });
+
+test('getAddonCatalogEndpoint builds Stremio catalog URLs with optional extra segment and preserves query params', () => {
+  assert.equal(
+    getAddonCatalogEndpoint('https://mediafusion.elfhosted.com/manifest.json', 'movie', 'top_movies'),
+    'https://mediafusion.elfhosted.com/catalog/movie/top_movies.json',
+  );
+  assert.equal(
+    getAddonCatalogEndpoint(
+      'https://fenixflix.fenixhub.online/qualities=1080p|audio=dublado/manifest.json?key=1',
+      'series',
+      'popular_br',
+      'skip=20',
+    ),
+    'https://fenixflix.fenixhub.online/qualities=1080p|audio=dublado/catalog/series/popular_br/skip=20.json?key=1',
+  );
+});
+
+test('Schema v2 compactly encodes and decodes catalog rules and catalogPageSize', () => {
+  const cfg: StreamHubConfig = {
+    addons: [
+      { url: 'https://mediafusion.elfhosted.com/manifest.json', name: 'MediaFusion' },
+      { url: 'https://cinemeta-catalogs.strem.io/manifest.json', name: 'Cinemeta' },
+    ],
+    resolutions: ['2160p', '1080p', '720p', '480p'],
+    allowUnknownRes: true,
+    languageMode: 'prioritize_ptbr',
+    strictMetaMatch: true,
+    timeoutMs: 6500,
+    tmdbApiKey: '',
+    catalogPageSize: 15,
+    catalogs: [
+      {
+        addonUrl: 'https://mediafusion.elfhosted.com/manifest.json',
+        type: 'movie',
+        id: 'mf_top',
+        name: 'Populares BR',
+        mode: 'home',
+        mergeGroup: 'Populares',
+      },
+      {
+        addonUrl: 'https://cinemeta-catalogs.strem.io/manifest.json',
+        type: 'series',
+        id: 'top',
+        name: 'Busca Cinemeta',
+        mode: 'search_only',
+      },
+    ],
+  };
+
+  const encoded = encodeConfigBase64Url(cfg);
+  const decoded = decodeConfigBase64Url(encoded);
+  assert.equal(decoded.catalogPageSize, 15);
+  assert.deepEqual(decoded.catalogs, cfg.catalogs);
+});
+

@@ -3,16 +3,25 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    image: streamhub-lite:local
     container_name: streamhub-lite
     restart: unless-stopped
+    init: true
     ports:
-      - "3000:3000"
+      - "${PORT:-3000}:3000"
+    env_file:
+      - path: .env
+        required: false
     environment:
       - NODE_ENV=production
       - PORT=3000
+      - TZ=America/Sao_Paulo
       - TMDB_API_KEY=${TMDB_API_KEY:-}
+      - PUBLIC_URL=${PUBLIC_URL:-}
+      - DEFAULT_USER_CONFIG=${DEFAULT_USER_CONFIG:-}
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 30s
       timeout: 5s
+      start_period: 10s
       retries: 3

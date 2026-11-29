@@ -1,10 +1,21 @@
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { ArrowLeft, ArrowRight } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AccountProfilesBar } from './components/AccountProfilesBar.tsx';
 import { AddonManager, type AddonProbeState } from './components/AddonManager.tsx';
+import { CatalogManager } from './components/CatalogManager.tsx';
 import { FilterSettings } from './components/FilterSettings.tsx';
 import { LinkOutputPanel } from './components/LinkOutputPanel.tsx';
 import { TopBar } from './components/TopBar.tsx';
+import {
+  WorkflowPipelineStrip,
+  type PipelineNodeSummary,
+} from './components/WorkflowPipelineStrip.tsx';
+import {
+  WorkflowSidebar,
+  type WorkflowStepId,
+  type WorkflowStepItem,
+} from './components/WorkflowSidebar.tsx';
 import {
   DEFAULT_CONFIG,
   decodeConfigBase64Url,
@@ -12,6 +23,7 @@ import {
   type AddonEntry,
   type StreamHubConfig,
 } from './core/config.ts';
+import { countResolvedCatalogShelves } from './core/catalogShared.ts';
 import { loadLocalDraft, saveLocalDraft } from './core/localDraft.ts';
 import type { ManifestProbeResult } from './core/probe.ts';
 import { auth, googleProvider } from './firebase.ts';
@@ -88,6 +100,7 @@ export default function App() {
   );
 
   const [config, setConfig] = useState<StreamHubConfig>(initialState.config);
+  const [activeStep, setActiveStep] = useState<WorkflowStepId>('addons');
   const [generatedEncoded, setGeneratedEncoded] = useState<string | null>(initialState.encoded);
   const [validationError, setValidationError] = useState('');
   const [probeMap, setProbeMap] = useState<Record<string, AddonProbeState>>({});
@@ -119,6 +132,7 @@ export default function App() {
           manifestName: data.name,
           logo: data.logo,
           version: data.version,
+          catalogs: data.catalogs ?? prev[data.url]?.catalogs,
           error: data.error,
           latencyMs: data.latencyMs,
         };
@@ -158,12 +172,13 @@ export default function App() {
 
       setProbeMap((prev) => {
         const next = { ...prev };
-        for (const u of cleanUrls) {
-          next[u] = {
+        for (const url of cleanUrls) {
+          next[url] = {
             status: 'checking',
-            manifestName: prev[u]?.manifestName,
-            logo: prev[u]?.logo,
-            version: prev[u]?.version,
+            manifestName: prev[url]?.manifestName,
+            logo: prev[url]?.logo,
+            version: prev[url]?.version,
+            catalogs: prev[url]?.catalogs,
           };
         }
         return next;
@@ -182,8 +197,8 @@ export default function App() {
       } catch {
         setProbeMap((prev) => {
           const next = { ...prev };
-          for (const u of cleanUrls) {
-            next[u] = { status: 'inactive', error: 'Falha na consulta' };
+          for (const url of cleanUrls) {
+            next[url] = { status: 'inactive', error: 'Falha na consulta' };
           }
           return next;
         });
@@ -205,6 +220,7 @@ export default function App() {
           manifestName: prev[addonUrl]?.manifestName,
           logo: prev[addonUrl]?.logo,
           version: prev[addonUrl]?.version,
+          catalogs: prev[addonUrl]?.catalogs,
         },
       }));
 
@@ -519,6 +535,11 @@ export default function App() {
     setConfig((prev) => ({
       ...prev,
       addons: prev.addons.map((item) => (item.url === oldUrl ? updated : item)),
+      catalogs: urlChanged && prev.catalogs
+        ? prev.catalogs.map((cat) =>
+            cat.addonUrl === oldUrl ? { ...cat, addonUrl: updated.url } : cat,
+          )
+        : prev.catalogs,
     }));
 
     if (urlChanged) {
@@ -527,7 +548,7 @@ export default function App() {
         delete next[oldUrl];
         return next;
       });
-      void probeAddon(updated.url, keepCustomName);
+      void probeAddon(updated.url, keepCustomName, true);
     }
   };
 
@@ -536,6 +557,7 @@ export default function App() {
     setConfig((prev) => ({
       ...prev,
       addons: prev.addons.filter((item) => item.url !== url),
+      catalogs: prev.catalogs?.filter((cat) => cat.addonUrl !== url),
     }));
     setProbeMap((prev) => {
       const next = { ...prev };
@@ -552,10 +574,9 @@ export default function App() {
   };
 
   const handleGenerate = () => {
+    setActiveStep('deploy');
     if (config.addons.length === 0) {
       setValidationError('Adicione pelo menos um addon upstream antes de gerar o link.');
-      const outputEl = document.getElementById('saida');
-      outputEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       return;
     }
 
@@ -575,96 +596,448 @@ export default function App() {
         ? 'PT-BR prioritário'
         : 'Todos os idiomas';
 
+  const activeAddonsCount = config.addons.filter(
+    (addon) => probeMap[addon.url]?.status === 'active',
+  ).length;
+  const inactiveAddonsCount = config.addons.filter(
+    (addon) => probeMap[addon.url]?.status === 'inactive',
+  ).length;
+  const checkingAddonsCount = config.addons.filter(
+    (addon) => probeMap[addon.url]?.status === 'checking',
+  ).length;
+
+  const discoveredCatalogsCount = useMemo(() => {
+    const keys = new Set<string>();
+    for (const addon of config.addons) {
+      for (const cat of probeMap[addon.url]?.catalogs || []) {
+        keys.add(`${addon.url}::${cat.type}::${cat.id}`);
+      }
+    }
+    return keys.size;
+  }, [config.addons, probeMap]);
+
+  const shelfCounts = useMemo(
+    () => countResolvedCatalogShelves(config.catalogs),
+    [config.catalogs],
+  );
+  const activeCatalogsCount = shelfCounts.totalShelves;
+  const homeCatalogsCount = shelfCounts.homeShelves;
+
+  const workflowSteps = useMemo<WorkflowStepItem[]>(() => {
+    const addonSummary =
+      config.addons.length === 0
+        ? 'Nenhum conectado'
+        : checkingAddonsCount > 0
+          ? `${config.addons.length} verificando...`
+          : inactiveAddonsCount > 0
+            ? `${activeAddonsCount}/${config.addons.length} ativos`
+            : `${config.addons.length} ${config.addons.length === 1 ? 'ativo' : 'ativos'}`;
+
+    const catalogSummary =
+      activeCatalogsCount > 0
+        ? `${activeCatalogsCount} ${activeCatalogsCount === 1 ? 'prateleira' : 'prateleiras'} · ${homeCatalogsCount} Home`
+        : discoveredCatalogsCount > 0
+          ? `${discoveredCatalogsCount} descobertos`
+          : 'Opcional';
+
+    const profileSummary = !user
+      ? 'Rascunho local'
+      : activeSavedProfile
+        ? hasUnsavedProfileChanges
+          ? `${activeSavedProfile.name} · editado`
+          : activeSavedProfile.name
+        : `${profiles.length} ${profiles.length === 1 ? 'salvo' : 'salvos'}`;
+
+    const deploySummary = activeProfileId
+      ? hasUnsavedProfileChanges
+        ? 'Perfil editado'
+        : 'Link permanente'
+      : generatedEncoded
+        ? isDirtySinceGenerate
+          ? 'Link desatualizado'
+          : 'URL pronta'
+        : 'Aguardando geração';
+
+    return [
+      {
+        id: 'addons',
+        index: '01',
+        label: 'Fontes & Addons',
+        shortLabel: 'Fontes',
+        summary: addonSummary,
+        completed: config.addons.length > 0 && inactiveAddonsCount === 0,
+        warning: inactiveAddonsCount > 0,
+      },
+      {
+        id: 'catalogs',
+        index: '02',
+        label: 'Catálogos & Raio-X',
+        shortLabel: 'Catálogos',
+        summary: catalogSummary,
+        completed: activeCatalogsCount > 0,
+      },
+      {
+        id: 'filters',
+        index: '03',
+        label: 'Filtros & Regras',
+        shortLabel: 'Filtros',
+        summary: `${config.resolutions.length} res · ${languageSummary}`,
+        completed: config.resolutions.length > 0,
+      },
+      {
+        id: 'profiles',
+        index: '04',
+        label: 'Perfis na Nuvem',
+        shortLabel: 'Perfis',
+        summary: profileSummary,
+        completed: Boolean(activeSavedProfile && !hasUnsavedProfileChanges),
+        warning: Boolean(activeSavedProfile && hasUnsavedProfileChanges),
+      },
+      {
+        id: 'deploy',
+        index: '05',
+        label: 'Publicar & Testar',
+        shortLabel: 'Publicar',
+        summary: deploySummary,
+        completed: Boolean(
+          (activeProfileId && !hasUnsavedProfileChanges) ||
+            (generatedEncoded && !isDirtySinceGenerate),
+        ),
+        warning: Boolean(
+          (!activeProfileId && isDirtySinceGenerate) ||
+            (activeProfileId && hasUnsavedProfileChanges),
+        ),
+      },
+    ];
+  }, [
+    activeAddonsCount,
+    activeCatalogsCount,
+    activeProfileId,
+    activeSavedProfile,
+    checkingAddonsCount,
+    config.addons.length,
+    config.resolutions.length,
+    discoveredCatalogsCount,
+    generatedEncoded,
+    hasUnsavedProfileChanges,
+    homeCatalogsCount,
+    inactiveAddonsCount,
+    isDirtySinceGenerate,
+    languageSummary,
+    profiles.length,
+    user,
+  ]);
+
+  const pipelineNodes = useMemo<PipelineNodeSummary[]>(() => {
+    return [
+      {
+        id: 'addons',
+        title: '1. Fontes',
+        primaryMetric: `${config.addons.length} ${config.addons.length === 1 ? 'addon' : 'addons'}`,
+        secondaryMeta:
+          config.addons.length === 0
+            ? 'Adicione URLs upstream'
+            : checkingAddonsCount > 0
+              ? 'Verificando manifestos...'
+              : `${activeAddonsCount} ${activeAddonsCount === 1 ? 'ativo' : 'ativos'}${inactiveAddonsCount > 0 ? ` · ${inactiveAddonsCount} ${inactiveAddonsCount === 1 ? 'inativo' : 'inativos'}` : ''}`,
+        state:
+          config.addons.length === 0
+            ? 'idle'
+            : inactiveAddonsCount > 0
+              ? 'attention'
+              : 'ready',
+      },
+      {
+        id: 'catalogs',
+        title: '2. Catálogos',
+        primaryMetric:
+          activeCatalogsCount > 0
+            ? `${activeCatalogsCount} ${activeCatalogsCount === 1 ? 'prateleira' : 'prateleiras'}`
+            : `${discoveredCatalogsCount} descobertos`,
+        secondaryMeta:
+          activeCatalogsCount > 0
+            ? `${homeCatalogsCount} Home · ${discoveredCatalogsCount} fontes`
+            : 'Mesclagem inteligente',
+        state: activeCatalogsCount > 0 ? 'ready' : 'idle',
+      },
+      {
+        id: 'filters',
+        title: '3. Filtros',
+        primaryMetric: languageSummary,
+        secondaryMeta: `${config.strictMetaMatch ? 'Strict Match' : 'Match livre'} · ${config.timeoutMs} ms`,
+        state: config.resolutions.length > 0 ? 'ready' : 'attention',
+      },
+      {
+        id: 'deploy',
+        title: '4. Saída',
+        primaryMetric: activeProfileId
+          ? 'Link Permanente'
+          : generatedEncoded
+            ? 'URL Stateless'
+            : 'Não gerado',
+        secondaryMeta: activeProfileId
+          ? hasUnsavedProfileChanges
+            ? 'Alterações pendentes'
+            : 'Sincronizado na nuvem'
+          : generatedEncoded
+            ? isDirtySinceGenerate
+              ? 'Clique para atualizar'
+              : 'Pronto para instalar'
+            : 'Gere e teste ao vivo',
+        state:
+          (activeProfileId && !hasUnsavedProfileChanges) ||
+          (generatedEncoded && !isDirtySinceGenerate)
+            ? 'ready'
+            : activeProfileId || generatedEncoded
+              ? 'attention'
+              : 'idle',
+      },
+    ];
+  }, [
+    activeAddonsCount,
+    activeCatalogsCount,
+    activeProfileId,
+    checkingAddonsCount,
+    config.addons.length,
+    config.resolutions.length,
+    config.strictMetaMatch,
+    config.timeoutMs,
+    discoveredCatalogsCount,
+    generatedEncoded,
+    hasUnsavedProfileChanges,
+    homeCatalogsCount,
+    inactiveAddonsCount,
+    isDirtySinceGenerate,
+    languageSummary,
+  ]);
+
+  const stageMeta: Record<WorkflowStepId, { title: string; subtitle: string }> = {
+    addons: {
+      title: 'Fontes & Addons Upstream',
+      subtitle:
+        'Conecte seus addons compatíveis com Stremio para validar disponibilidade, logos e catálogos expostos.',
+    },
+    catalogs: {
+      title: 'Curadoria de Catálogos',
+      subtitle:
+        'Use o Raio-X para eliminar listas duplicadas, mesclar grupos e manter sua tela inicial limpa.',
+    },
+    filters: {
+      title: 'Filtros e Motor Anti-Mismatch',
+      subtitle:
+        'Configure resoluções aceitas, prioridade PT-BR, validação via Cinemeta/TMDB e timeout por addon.',
+    },
+    profiles: {
+      title: 'Perfis Salvos na Nuvem',
+      subtitle:
+        'Mantenha múltiplos perfis sincronizados na sua conta com link permanente para Nuvio e Stremio.',
+    },
+    deploy: {
+      title: 'Publicar e Testar Pipeline',
+      subtitle:
+        'Copie sua URL final de instalação e execute uma consulta real para inspecionar latência e streams.',
+    },
+  };
+
+  const currentStepIndex = workflowSteps.findIndex((s) => s.id === activeStep);
+  const prevStep = currentStepIndex > 0 ? workflowSteps[currentStepIndex - 1] : null;
+  const nextStep =
+    currentStepIndex >= 0 && currentStepIndex < workflowSteps.length - 1
+      ? workflowSteps[currentStepIndex + 1]
+      : null;
+
+  const activeStepItem = workflowSteps[currentStepIndex] || workflowSteps[0];
+  const currentMeta = stageMeta[activeStep];
+
   return (
-    <div className="min-h-screen bg-[#0B0F17] text-slate-100 flex flex-col">
-      <TopBar onGenerateClick={handleGenerate} />
+    <div className="min-h-screen flex flex-col lg:flex-row bg-[#090C12] text-slate-100">
+      {/* Left Workflow Rail (Desktop) */}
+      <WorkflowSidebar
+        steps={workflowSteps}
+        activeStep={activeStep}
+        onSelectStep={setActiveStep}
+        user={user}
+        authLoading={authLoading}
+        onSignIn={() => void handleSignIn()}
+        onSignOut={() => void handleSignOut()}
+        renderMode="rail"
+      />
 
-      <main className="mx-auto w-full max-w-[1200px] flex-1 px-4 py-8 sm:px-6 sm:py-10">
-        <div className="max-w-3xl">
-          <h1 className="font-display text-3xl font-bold tracking-tight text-white sm:text-4xl [text-wrap:balance]">
-            Agregador Inteligente para Stremio e Nuvio
-          </h1>
-          <p className="mt-3 text-base leading-relaxed text-slate-400">
-            Unifique seus addons de stream em alta velocidade, salve perfis na sua conta para nunca perder configurações em atualizações e valide ano, temporada, episódio e título via Cinemeta e TMDB.
-          </p>
+      {/* Right Workspace Column */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <TopBar
+          stepTitle={activeStepItem.label}
+          activeProfileName={activeSavedProfile?.name || (activeProfileId ? profileNameInput : null)}
+          canQuickSaveProfile={Boolean(user && config.addons.length > 0)}
+          savingProfile={savingProfile}
+          hasUnsavedProfileChanges={hasUnsavedProfileChanges}
+          onQuickSaveProfile={() => void handleSaveProfile(!activeProfileId)}
+          onGenerateClick={handleGenerate}
+        />
 
-          <div className="mt-4 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-400 tabular-nums">
-            <span>{config.addons.length} {config.addons.length === 1 ? 'addon' : 'addons'}</span>
-            <span aria-hidden="true">·</span>
-            <span>{config.strictMetaMatch ? 'Anti-Mismatch ativo' : 'Anti-Mismatch desativado'}</span>
-            <span aria-hidden="true">·</span>
-            <span>{languageSummary}</span>
-            <span aria-hidden="true">·</span>
-            <span className="font-mono">Timeout {config.timeoutMs} ms</span>
-          </div>
-        </div>
+        {/* Mobile / Tablet Compact Horizontal Stepper */}
+        <WorkflowSidebar
+          steps={workflowSteps}
+          activeStep={activeStep}
+          onSelectStep={setActiveStep}
+          user={user}
+          authLoading={authLoading}
+          onSignIn={() => void handleSignIn()}
+          onSignOut={() => void handleSignOut()}
+          renderMode="mobile"
+        />
 
-        <div className="mt-7">
-          <AccountProfilesBar
-            user={user}
-            authLoading={authLoading}
-            authError={authError}
-            profiles={profiles}
-            activeProfileId={activeProfileId}
-            defaultProfileId={defaultProfileId}
-            profileNameInput={profileNameInput}
-            savingProfile={savingProfile}
-            saveFeedback={saveFeedback}
-            saveError={saveError}
-            hasAddons={config.addons.length > 0}
-            onProfileNameChange={setProfileNameInput}
-            onSignIn={() => void handleSignIn()}
-            onSignOut={() => void handleSignOut()}
-            onSaveProfile={(asNew) => void handleSaveProfile(asNew)}
-            onSelectProfile={handleSelectProfile}
-            onSetDefaultProfile={(id) => void handleSetDefaultProfile(id)}
-            onDeleteProfile={(profile) => void handleDeleteProfile(profile)}
-            onStartNewDraft={handleStartNewDraft}
-          />
-        </div>
+        {/* Workflow Canvas */}
+        <main className="workflow-canvas-bg flex-1 px-4 py-5 sm:px-6 lg:px-8 lg:py-6">
+          <div className="mx-auto w-full max-w-[1040px] space-y-5">
+            {/* Contextual Stage Header */}
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+              <div className="min-w-0">
+                <p className="font-mono text-xs text-blue-400 tabular-nums">
+                  Etapa {activeStepItem.index} de 05
+                </p>
+                <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-white sm:text-3xl [text-wrap:balance]">
+                  {currentMeta.title}
+                </h1>
+                <p className="mt-1.5 text-sm leading-relaxed text-slate-400 max-w-2xl">
+                  {currentMeta.subtitle}
+                </p>
+              </div>
+            </div>
 
-        <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
-          <div className="space-y-6 lg:col-span-7">
-            <AddonManager
-              addons={config.addons}
-              probeMap={probeMap}
-              onAddAddon={handleAddAddon}
-              onUpdateAddon={handleUpdateAddon}
-              onRemoveAddon={handleRemoveAddon}
-              onRefreshAddon={(url) => void probeAddon(url, customNamedUrlsRef.current.has(url), true)}
-              onRefreshAll={handleRefreshAll}
+            {/* Interactive 4-Node Visual Pipeline Strip */}
+            <WorkflowPipelineStrip
+              nodes={pipelineNodes}
+              activeStep={activeStep}
+              onSelectStep={setActiveStep}
             />
-            <FilterSettings config={config} onChange={setConfig} />
-          </div>
 
-          <div className="lg:col-span-5">
-            <LinkOutputPanel
-              encodedConfig={generatedEncoded}
-              activeProfileId={activeProfileId}
-              activeProfileName={activeSavedProfile?.name || profileNameInput}
-              hasAddons={config.addons.length > 0}
-              validationError={validationError}
-              onGenerate={handleGenerate}
-              isDirtySinceGenerate={isDirtySinceGenerate}
-              hasUnsavedProfileChanges={hasUnsavedProfileChanges}
-            />
-          </div>
-        </div>
-      </main>
+            {/* Active Workflow Stage Surface */}
+            <div>
+              {activeStep === 'addons' && (
+                <AddonManager
+                  addons={config.addons}
+                  probeMap={probeMap}
+                  onAddAddon={handleAddAddon}
+                  onUpdateAddon={handleUpdateAddon}
+                  onRemoveAddon={handleRemoveAddon}
+                  onRefreshAddon={(url) =>
+                    void probeAddon(url, customNamedUrlsRef.current.has(url), true)
+                  }
+                  onRefreshAll={handleRefreshAll}
+                />
+              )}
 
-      <footer className="border-t border-white/[0.06] py-6">
-        <div className="mx-auto flex max-w-[1200px] flex-wrap items-center justify-between gap-4 px-4 text-xs text-slate-500 sm:px-6">
-          <span>StreamHub Lite · Agregador de Streams</span>
-          <a
-            href="/manifest.json"
-            target="_blank"
-            rel="noreferrer"
-            className="font-mono hover:text-slate-300 transition-colors"
-          >
-            /manifest.json
-          </a>
-        </div>
-      </footer>
+              {activeStep === 'catalogs' && (
+                <CatalogManager
+                  addons={config.addons}
+                  probeMap={probeMap}
+                  config={config}
+                  onChange={setConfig}
+                  defaultExpanded
+                />
+              )}
+
+              {activeStep === 'filters' && (
+                <FilterSettings config={config} onChange={setConfig} />
+              )}
+
+              {activeStep === 'profiles' && (
+                <AccountProfilesBar
+                  user={user}
+                  authLoading={authLoading}
+                  authError={authError}
+                  profiles={profiles}
+                  activeProfileId={activeProfileId}
+                  defaultProfileId={defaultProfileId}
+                  profileNameInput={profileNameInput}
+                  savingProfile={savingProfile}
+                  saveFeedback={saveFeedback}
+                  saveError={saveError}
+                  hasAddons={config.addons.length > 0}
+                  onProfileNameChange={setProfileNameInput}
+                  onSignIn={() => void handleSignIn()}
+                  onSignOut={() => void handleSignOut()}
+                  onSaveProfile={(asNew) => void handleSaveProfile(asNew)}
+                  onSelectProfile={handleSelectProfile}
+                  onSetDefaultProfile={(id) => void handleSetDefaultProfile(id)}
+                  onDeleteProfile={(profile) => void handleDeleteProfile(profile)}
+                  onStartNewDraft={handleStartNewDraft}
+                />
+              )}
+
+              {activeStep === 'deploy' && (
+                <LinkOutputPanel
+                  encodedConfig={generatedEncoded}
+                  activeProfileId={activeProfileId}
+                  activeProfileName={activeSavedProfile?.name || profileNameInput}
+                  hasAddons={config.addons.length > 0}
+                  validationError={validationError}
+                  onGenerate={handleGenerate}
+                  onGoToAddons={() => setActiveStep('addons')}
+                  isDirtySinceGenerate={isDirtySinceGenerate}
+                  hasUnsavedProfileChanges={hasUnsavedProfileChanges}
+                />
+              )}
+            </div>
+
+            {/* Workflow Step Footer Navigation */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.07] pt-5">
+              <div>
+                {prevStep ? (
+                  <button
+                    type="button"
+                    onClick={() => setActiveStep(prevStep.id)}
+                    className="inline-flex min-h-[42px] items-center gap-2 rounded-lg border border-white/[0.1] bg-[#10151F] px-4 py-2 text-xs font-medium text-slate-300 transition-colors hover:border-white/20 hover:text-white whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Voltar: {prevStep.shortLabel}</span>
+                  </button>
+                ) : (
+                  <a
+                    href="/manifest.json"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="font-mono text-xs text-slate-500 hover:text-slate-300 transition-colors"
+                  >
+                    /manifest.json
+                  </a>
+                )}
+              </div>
+
+              <div className="flex items-center gap-3">
+                {prevStep && (
+                  <a
+                    href="/manifest.json"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="hidden sm:inline font-mono text-xs text-slate-500 hover:text-slate-300 transition-colors"
+                  >
+                    /manifest.json
+                  </a>
+                )}
+
+                {nextStep && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (nextStep.id === 'deploy' && config.addons.length > 0 && !generatedEncoded && !activeProfileId) {
+                        handleGenerate();
+                      } else {
+                        setActiveStep(nextStep.id);
+                      }
+                    }}
+                    className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-500 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+                  >
+                    <span>Próxima etapa: {nextStep.shortLabel}</span>
+                    <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </main>
+      </div>
     </div>
   );
 }

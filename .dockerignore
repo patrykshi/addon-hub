@@ -1,0 +1,15 @@
+node_modules
+dist
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+.aistudio
+.playwright-cli
+*.log
+npm-debug.log*
+start-windows.bat
+start-linux-mac.sh
+README.md
+security_spec.md

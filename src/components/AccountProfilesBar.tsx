@@ -60,18 +60,18 @@ export const AccountProfilesBar: React.FC<AccountProfilesBarProps> = ({
     <section
       id="perfis"
       aria-labelledby="profiles-heading"
-      className="rounded-xl border border-white/[0.08] bg-[#111723] p-5 sm:p-6"
+      className="rounded-xl border border-white/[0.08] bg-[#10151F] p-5 sm:p-6"
     >
-      <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/[0.07] pb-4">
+      <div className="flex flex-col gap-4 border-b border-white/[0.07] pb-4 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <Cloud className="h-4 w-4 text-blue-400 shrink-0" aria-hidden="true" />
-            <h2 id="profiles-heading" className="text-lg font-semibold text-white">
-              Conta e Perfis Salvos na Nuvem
+            <h2 id="profiles-heading" className="text-base font-semibold text-white">
+              Sincronização e Link Permanente
             </h2>
           </div>
-          <p className="mt-1 text-sm text-slate-400">
-            Salve suas configurações na sua conta para não perdê-las a cada atualização e use um link permanente no Nuvio e Stremio.
+          <p className="mt-1 text-xs text-slate-400">
+            Salve suas configurações na sua conta para não perdê-las a cada atualização e use uma URL fixa no Nuvio e Stremio.
           </p>
         </div>
 
@@ -228,7 +228,7 @@ export const AccountProfilesBar: React.FC<AccountProfilesBarProps> = ({
 
             {profiles.length === 0 ? (
               <p className="text-xs text-slate-500 py-2">
-                Nenhum perfil salvo ainda. Adicione seus addons abaixo e clique em &ldquo;Salvar Perfil&rdquo; para criar seu link permanente.
+                Nenhum perfil salvo ainda. Adicione seus addons na etapa Fontes e clique em &ldquo;Salvar Perfil&rdquo; para criar seu link permanente.
               </p>
             ) : (
               <ul className="divide-y divide-white/[0.06]">

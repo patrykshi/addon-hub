@@ -15,13 +15,6 @@ export const sharedHttpsAgent = new https.Agent({
   maxSockets: 64,
 });
 
-export type ProxyUrlBuilder = (targetUrl: string) => string;
-
-export const DEFAULT_CORS_PROXIES: ProxyUrlBuilder[] = [
-  (targetUrl: string) => `https://corsproxy.io/?url=${encodeURIComponent(targetUrl)}`,
-  (targetUrl: string) => `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`,
-];
-
 function isLocalUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
@@ -35,22 +28,43 @@ function isLocalUrl(rawUrl: string): boolean {
   }
 }
 
-function shouldTryProxyFallback(error: unknown): boolean {
+const NATIVE_FETCH_RETRY_NET_CODES = new Set([
+  'ECONNRESET',
+  'EPROTO',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'ERR_SSL_WRONG_VERSION_NUMBER',
+]);
+
+function shouldTryNativeFetchFallback(error: unknown): boolean {
   if (!axios.isAxiosError(error)) return false;
   if (
     error.code === 'ERR_CANCELED' ||
     error.code === 'ECONNABORTED' ||
     error.code === 'ETIMEDOUT'
   ) {
-    // NUNCA acionar proxy se o servidor original deu timeout (evita multiplicar o tempo por 3x)
     return false;
   }
-  const status = error.response?.status;
-  // Aciona proxy apenas em bloqueios de WAF/Cloudflare/Rate-Limit ou erro de TLS/Conexão rápida
-  if (status === undefined) {
-    return error.code === 'ECONNRESET' || error.code === 'EPROTO';
+  // Nunca repetir imediatamente em 401/403/429 para evitar disparar alertas de abuso/rate limit
+  if (error.response?.status !== undefined) {
+    return false;
   }
-  return status === 403 || status === 503 || status === 429;
+  return typeof error.code === 'string' && NATIVE_FETCH_RETRY_NET_CODES.has(error.code);
+}
+
+export function isHtmlChallengePayload(data: unknown): boolean {
+  if (typeof data !== 'string') return false;
+  const trimmed = data.replace(/^\uFEFF+/, '').trim().toLowerCase();
+  if (!trimmed) return false;
+  return (
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<html') ||
+    trimmed.includes('just a moment...') ||
+    trimmed.includes('cf-browser-verification') ||
+    trimmed.includes('attention required! | cloudflare')
+  );
 }
 
 function isValidStremioPayload(data: unknown, targetUrl = ''): boolean {
@@ -59,7 +73,7 @@ function isValidStremioPayload(data: unknown, targetUrl = ''): boolean {
 
   let resolved: unknown = data;
   if (typeof resolved === 'string') {
-    const trimmed = resolved.trim();
+    const trimmed = resolved.replace(/^\uFEFF+/, '').trim();
     if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return false;
     try {
       resolved = JSON.parse(trimmed);
@@ -70,11 +84,23 @@ function isValidStremioPayload(data: unknown, targetUrl = ''): boolean {
 
   if (Array.isArray(resolved)) return true;
   if (resolved && typeof resolved === 'object') {
-    const obj = resolved as { streams?: unknown; id?: unknown; name?: unknown; resources?: unknown };
-    if (Array.isArray(obj.streams)) return true;
+    const obj = resolved as {
+      streams?: unknown;
+      metas?: unknown;
+      id?: unknown;
+      name?: unknown;
+      resources?: unknown;
+      catalogs?: unknown;
+      types?: unknown;
+    };
+    if (Array.isArray(obj.streams) || Array.isArray(obj.metas)) return true;
     if (
       isManifestRequest &&
-      (typeof obj.id === 'string' || typeof obj.name === 'string' || Array.isArray(obj.resources))
+      (typeof obj.id === 'string' ||
+        typeof obj.name === 'string' ||
+        Array.isArray(obj.resources) ||
+        Array.isArray(obj.catalogs) ||
+        Array.isArray(obj.types))
     ) {
       return true;
     }
@@ -82,12 +108,53 @@ function isValidStremioPayload(data: unknown, targetUrl = ''): boolean {
   return false;
 }
 
+async function tryNativeFetchJson(
+  url: string,
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): Promise<unknown | null> {
+  if (typeof globalThis.fetch !== 'function' || isLocalUrl(url)) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, 3500));
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  try {
+    const res = await globalThis.fetch(url, {
+      method: 'GET',
+      headers: STREMIO_CLIENT_HEADERS,
+      signal: controller.signal,
+      redirect: 'follow',
+    });
+    if (!res.ok) return null;
+    const text = await res.text();
+    if (isHtmlChallengePayload(text)) return null;
+    if (!isValidStremioPayload(text, url)) return null;
+    try {
+      return JSON.parse(text.replace(/^\uFEFF+/, '').trim());
+    } catch {
+      return text;
+    }
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+/**
+ * Executa requisição direta sempre a partir do IP do próprio servidor (sem proxies públicos
+ * de terceiros que trocam o IP de saída e derrubam tokens/contas de addons).
+ */
 export async function fetchWithFallback(
   url: string,
   timeoutMs: number,
   externalSignal?: AbortSignal,
-  proxyBuilders: ProxyUrlBuilder[] = DEFAULT_CORS_PROXIES,
-): Promise<{ data: unknown; viaProxy: boolean }> {
+): Promise<{ data: unknown; viaProxy: false }> {
+  let caughtOrChallengeError: unknown = null;
+  let directWasHtmlChallenge = false;
+
   try {
     const response = await axios.get<unknown>(url, {
       timeout: timeoutMs,
@@ -96,41 +163,158 @@ export async function fetchWithFallback(
       httpAgent: sharedHttpAgent,
       httpsAgent: sharedHttpsAgent,
     });
-    return { data: response.data, viaProxy: false };
+
+    if (!isHtmlChallengePayload(response.data)) {
+      return { data: response.data, viaProxy: false };
+    }
+
+    directWasHtmlChallenge = true;
+    caughtOrChallengeError = new Error('Bloqueio HTML/Cloudflare retornado pelo servidor');
   } catch (directError) {
-    if (externalSignal?.aborted || !shouldTryProxyFallback(directError)) {
+    caughtOrChallengeError = directError;
+    if (externalSignal?.aborted || !shouldTryNativeFetchFallback(directError)) {
       throw directError;
     }
+  }
 
-    const usingDefaultProxies = proxyBuilders === DEFAULT_CORS_PROXIES;
-    if (usingDefaultProxies && isLocalUrl(url)) {
-      throw directError;
+  // Tenta Node native fetch (TLS/HTTP2 moderno, mesmo IP local) apenas em falha TLS/socket ou desafio HTML
+  if (
+    !externalSignal?.aborted &&
+    (directWasHtmlChallenge || shouldTryNativeFetchFallback(caughtOrChallengeError))
+  ) {
+    const nativeData = await tryNativeFetchJson(url, timeoutMs, externalSignal);
+    if (nativeData !== null) {
+      return { data: nativeData, viaProxy: false };
     }
+  }
 
-    const proxyTimeoutMs = Math.min(timeoutMs, 2600);
+  throw caughtOrChallengeError;
+}
 
-    for (const buildProxyUrl of proxyBuilders) {
-      if (externalSignal?.aborted) break;
-      try {
-        const proxyUrl = buildProxyUrl(url);
-        const proxyResponse = await axios.get<unknown>(proxyUrl, {
-          timeout: proxyTimeoutMs,
-          signal: externalSignal,
-          headers: STREMIO_CLIENT_HEADERS,
-          httpAgent: sharedHttpAgent,
-          httpsAgent: sharedHttpsAgent,
-        });
-        if (isValidStremioPayload(proxyResponse.data, url)) {
-          return { data: proxyResponse.data, viaProxy: true };
-        }
-      } catch {
-        // Tenta o próximo proxy
-      }
+export interface AddonBlockSignal {
+  status?: number;
+  reason: string;
+  cooldownMs: number;
+}
+
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutos para HTTP 429
+const DEFAULT_FORBIDDEN_COOLDOWN_MS = 3 * 60 * 1000; // 3 minutos para HTTP 401/403/Cloudflare
+const MIN_RETRY_AFTER_MS = 15 * 1000;
+const MAX_RETRY_AFTER_MS = 15 * 60 * 1000;
+
+function parseRetryAfterMs(rawHeader: unknown, now = Date.now()): number | undefined {
+  if (rawHeader === undefined || rawHeader === null) return undefined;
+  const value = Array.isArray(rawHeader) ? String(rawHeader[0] ?? '') : String(rawHeader);
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, Math.round(seconds * 1000)));
+  }
+
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) {
+    const diff = parsedDate - now;
+    if (diff > 0) {
+      return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, diff));
     }
+  }
+  return undefined;
+}
 
-    throw directError;
+export function extractAddonBlockSignal(error: unknown, now = Date.now()): AddonBlockSignal | null {
+  if (axios.isAxiosError(error)) {
+    const status = error.response?.status;
+    if (status === 429) {
+      const retryAfterMs = parseRetryAfterMs(error.response?.headers?.['retry-after'], now);
+      return {
+        status,
+        reason: 'HTTP 429 (limite de requisições)',
+        cooldownMs: retryAfterMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+      };
+    }
+    if (status === 401 || status === 403) {
+      const retryAfterMs = parseRetryAfterMs(error.response?.headers?.['retry-after'], now);
+      return {
+        status,
+        reason: `HTTP ${status}`,
+        cooldownMs: retryAfterMs ?? DEFAULT_FORBIDDEN_COOLDOWN_MS,
+      };
+    }
+  }
+
+  if (error instanceof Error && error.message.includes('Cloudflare')) {
+    return {
+      status: 403,
+      reason: 'Bloqueio Cloudflare/WAF',
+      cooldownMs: DEFAULT_FORBIDDEN_COOLDOWN_MS,
+    };
+  }
+
+  return null;
+}
+
+export interface AddonCooldownState {
+  until: number;
+  remainingMs: number;
+  reason: string;
+  status?: number;
+}
+
+export class AddonCircuitBreaker {
+  private readonly store = new Map<string, { until: number; reason: string; status?: number }>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = 500) {
+    this.maxEntries = maxEntries;
+  }
+
+  static normalizeKey(addonUrl: string): string {
+    return addonUrl.trim();
+  }
+
+  recordBlock(addonUrl: string, signal: AddonBlockSignal, now = Date.now()): void {
+    const key = AddonCircuitBreaker.normalizeKey(addonUrl);
+    if (!key) return;
+    if (this.store.size >= this.maxEntries && !this.store.has(key)) {
+      const oldest = this.store.keys().next().value;
+      if (oldest) this.store.delete(oldest);
+    }
+    this.store.set(key, {
+      until: now + Math.max(1000, signal.cooldownMs),
+      reason: signal.reason,
+      status: signal.status,
+    });
+  }
+
+  getCooldown(addonUrl: string, now = Date.now()): AddonCooldownState | undefined {
+    const key = AddonCircuitBreaker.normalizeKey(addonUrl);
+    const entry = this.store.get(key);
+    if (!entry) return undefined;
+    const remainingMs = entry.until - now;
+    if (remainingMs <= 0) {
+      this.store.delete(key);
+      return undefined;
+    }
+    return {
+      until: entry.until,
+      remainingMs,
+      reason: entry.reason,
+      status: entry.status,
+    };
+  }
+
+  clear(addonUrl: string): void {
+    this.store.delete(AddonCircuitBreaker.normalizeKey(addonUrl));
+  }
+
+  clearAll(): void {
+    this.store.clear();
   }
 }
+
+export const globalAddonCircuitBreaker = new AddonCircuitBreaker();
 
 export interface StreamCacheEntry {
   streams: RawAddonStream[];
@@ -208,69 +392,20 @@ export class StreamCache {
 export const globalStreamCache = new StreamCache();
 
 const WARMUP_HOST_SUBSTRINGS = ['onrender.com', 'shardweb.app', 'duckdns.org', 'fenixhub.online'];
-const WARMUP_THROTTLE_MS = 4 * 60 * 1000;
-const WARMUP_TRACK_TTL_MS = 2 * 60 * 60 * 1000;
 
+/**
+ * Mantido desativado por padrão para evitar pings automáticos em segundo plano
+ * que geram tráfego extra e derrubam addons com proteção anti-abuso / limite de consultas.
+ */
 export class AddonWarmer {
-  private readonly lastPingAt = new Map<string, number>();
-  private readonly trackedAddons = new Map<string, number>();
-  private timer: ReturnType<typeof setInterval> | null = null;
-
   isColdStartHost(url: string): boolean {
     const lower = url.toLowerCase();
     return WARMUP_HOST_SUBSTRINGS.some((host) => lower.includes(host));
   }
 
-  startBackgroundLoop(intervalMs = 8 * 60 * 1000): void {
-    if (this.timer) return;
-    this.timer = setInterval(() => {
-      const now = Date.now();
-      for (const [url, seenAt] of this.trackedAddons.entries()) {
-        if (now - seenAt > WARMUP_TRACK_TTL_MS) {
-          this.trackedAddons.delete(url);
-          continue;
-        }
-        void this.pingAddon(url);
-      }
-    }, intervalMs);
-    if (typeof this.timer.unref === 'function') {
-      this.timer.unref();
-    }
-  }
-
-  private async pingAddon(url: string): Promise<void> {
-    const now = Date.now();
-    const last = this.lastPingAt.get(url) ?? 0;
-    if (now - last < WARMUP_THROTTLE_MS) return;
-
-    this.lastPingAt.set(url, now);
-    try {
-      await axios.get(url, {
-        timeout: 4500,
-        headers: STREMIO_CLIENT_HEADERS,
-        httpAgent: sharedHttpAgent,
-        httpsAgent: sharedHttpsAgent,
-      });
-    } catch {
-      // Ping de aquecimento silencioso
-    }
-  }
-
-  warmAddons(addons: AddonEntry[]): void {
-    if (!Array.isArray(addons) || addons.length === 0) return;
-    const now = Date.now();
-
-    for (const addon of addons) {
-      if (!addon?.url || !this.isColdStartHost(addon.url)) continue;
-      if (this.trackedAddons.size >= 100 && !this.trackedAddons.has(addon.url)) {
-        const oldest = this.trackedAddons.keys().next().value;
-        if (oldest) this.trackedAddons.delete(oldest);
-      }
-      this.trackedAddons.set(addon.url, now);
-      void this.pingAddon(addon.url);
-    }
+  warmAddons(_addons: AddonEntry[]): void {
+    // Intencionalmente desativado por padrão para evitar consultas em segundo plano
   }
 }
 
 export const globalAddonWarmer = new AddonWarmer();
-globalAddonWarmer.startBackgroundLoop();

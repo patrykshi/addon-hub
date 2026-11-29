@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import compression from 'compression';
@@ -8,6 +9,13 @@ import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { decodeConfigBase64Url } from './src/core/config.ts';
+import {
+  buildCatalogExtraSegment,
+  clearCatalogCache,
+  fetchAggregatedCatalog,
+  scanCatalogsOverlap,
+  type CatalogScanTarget,
+} from './src/core/catalogs.ts';
 import {
   buildManifest,
   clearPipelineResponseCache,
@@ -20,7 +28,6 @@ import {
   type FirebaseClientConfig,
 } from './src/core/profileStore.ts';
 import { probeAddonManifest, probeManyAddonManifests } from './src/core/probe.ts';
-import { globalAddonWarmer } from './src/core/streamCache.ts';
 
 dotenv.config();
 
@@ -36,7 +43,44 @@ const IS_PROD =
   !isDevRunner &&
   (process.env.NODE_ENV === 'production' || existsSync(path.join(DIST_DIR, 'index.html')));
 
+function normalizeBaseUrl(raw?: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!/^https?:\/\/[^/\s]+/i.test(trimmed)) return null;
+  return trimmed;
+}
+
+function getLocalLanUrls(port: number): string[] {
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  const interfaces = os.networkInterfaces();
+  for (const entries of Object.values(interfaces)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info.family !== 'IPv4' || info.internal) continue;
+      if (info.address.startsWith('169.254.')) continue;
+      const url = `http://${info.address}:${port}`;
+      if (!seen.has(url)) {
+        seen.add(url);
+        urls.push(url);
+      }
+    }
+  }
+  return urls;
+}
+
 function loadFirebaseConfig(): FirebaseClientConfig | null {
+  const envProjectId = process.env.FIREBASE_PROJECT_ID?.trim();
+  const envApiKey = process.env.FIREBASE_API_KEY?.trim();
+  const envDatabaseId = process.env.FIREBASE_DATABASE_ID?.trim();
+  if (envProjectId && envApiKey && envDatabaseId) {
+    return {
+      projectId: envProjectId,
+      apiKey: envApiKey,
+      firestoreDatabaseId: envDatabaseId,
+    };
+  }
+
   try {
     const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
     if (!existsSync(configPath)) return null;
@@ -67,6 +111,7 @@ function setStremioJsonHeaders(res: Response): void {
 async function createServer() {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   app.use(compression());
 
   // CORS obrigatório para Stremio, Nuvio e chamadas externas
@@ -105,14 +150,44 @@ async function createServer() {
   app.get('/p/:profileId/manifest.json', async (req: Request, res: Response) => {
     setStremioJsonHeaders(res);
     const profileId = typeof req.params.profileId === 'string' ? req.params.profileId.trim() : '';
+    let cfg = null;
     if (isValidProfileId(profileId)) {
-      const cfg = await fetchProfileConfigFromFirestore(profileId, firebaseClientConfig);
-      if (cfg) {
-        globalAddonWarmer.warmAddons(cfg.addons);
-      }
+      cfg = await fetchProfileConfigFromFirestore(profileId, firebaseClientConfig);
     }
-    res.status(200).json(buildManifest());
+    res.status(200).json(buildManifest(cfg ?? undefined));
   });
+
+  const handleProfileCatalogRequest = async (req: Request, res: Response) => {
+    setStremioJsonHeaders(res);
+    const profileId = typeof req.params.profileId === 'string' ? req.params.profileId.trim() : '';
+    const type = typeof req.params.type === 'string' ? req.params.type : '';
+    const rawId = (typeof req.params.id === 'string' ? req.params.id : '').replace(/\.json$/i, '');
+    const extraSegment = buildCatalogExtraSegment(
+      typeof req.params.extra === 'string' ? req.params.extra : undefined,
+      req.query as Record<string, unknown>,
+    );
+
+    if (!isValidProfileId(profileId) || !type || !rawId) {
+      res.status(200).json({ metas: [] });
+      return;
+    }
+
+    try {
+      const cfg = await fetchProfileConfigFromFirestore(profileId, firebaseClientConfig);
+      if (!cfg) {
+        res.status(200).json({ metas: [] });
+        return;
+      }
+      const metas = await fetchAggregatedCatalog(cfg, type, rawId, extraSegment);
+      res.status(200).json({ metas });
+    } catch (error) {
+      console.error('[StreamHub Lite] Profile catalog error:', error);
+      res.status(200).json({ metas: [] });
+    }
+  };
+
+  app.get('/p/:profileId/catalog/:type/:id.json', handleProfileCatalogRequest);
+  app.get('/p/:profileId/catalog/:type/:id/:extra.json', handleProfileCatalogRequest);
 
   const handleProfileStreamRequest = async (req: Request, res: Response) => {
     setStremioJsonHeaders(res);
@@ -176,12 +251,39 @@ async function createServer() {
   app.get(['/manifest.json', '/:config/manifest.json'], (req: Request, res: Response) => {
     setStremioJsonHeaders(res);
     const effectiveConfig = resolveEffectiveConfigParam(req.params.config);
-    if (effectiveConfig) {
-      const config = decodeConfigBase64Url(effectiveConfig);
-      globalAddonWarmer.warmAddons(config.addons);
-    }
-    res.status(200).json(buildManifest());
+    const config = effectiveConfig ? decodeConfigBase64Url(effectiveConfig) : undefined;
+    res.status(200).json(buildManifest(config));
   });
+
+  const handleCatalogRequest = async (req: Request, res: Response) => {
+    setStremioJsonHeaders(res);
+    const effectiveConfig = resolveEffectiveConfigParam(req.params.config);
+    const type = typeof req.params.type === 'string' ? req.params.type : '';
+    const rawId = (typeof req.params.id === 'string' ? req.params.id : '').replace(/\.json$/i, '');
+    const extraSegment = buildCatalogExtraSegment(
+      typeof req.params.extra === 'string' ? req.params.extra : undefined,
+      req.query as Record<string, unknown>,
+    );
+
+    if (!type || !rawId) {
+      res.status(200).json({ metas: [] });
+      return;
+    }
+
+    try {
+      const config = decodeConfigBase64Url(effectiveConfig);
+      const metas = await fetchAggregatedCatalog(config, type, rawId, extraSegment);
+      res.status(200).json({ metas });
+    } catch (error) {
+      console.error('[StreamHub Lite] Catalog error:', error);
+      res.status(200).json({ metas: [] });
+    }
+  };
+
+  app.get('/catalog/:type/:id.json', handleCatalogRequest);
+  app.get('/catalog/:type/:id/:extra.json', handleCatalogRequest);
+  app.get('/:config/catalog/:type/:id.json', handleCatalogRequest);
+  app.get('/:config/catalog/:type/:id/:extra.json', handleCatalogRequest);
 
   const handleStreamRequest = async (req: Request, res: Response) => {
     setStremioJsonHeaders(res);
@@ -214,6 +316,17 @@ async function createServer() {
     res.json({ status: 'ok', service: 'streamhub-lite' });
   });
 
+  app.get('/api/server-info', (_req: Request, res: Response) => {
+    setStremioJsonHeaders(res);
+    res.json({
+      port: PORT,
+      mode: IS_PROD ? 'production' : 'development',
+      publicUrl: normalizeBaseUrl(process.env.PUBLIC_URL),
+      lanUrls: getLocalLanUrls(PORT),
+      cloudProfilesEnabled: Boolean(firebaseClientConfig),
+    });
+  });
+
   app.get('/api/probe-manifest', async (req: Request, res: Response) => {
     setStremioJsonHeaders(res);
     const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
@@ -223,7 +336,7 @@ async function createServer() {
       return;
     }
 
-    const result = await probeAddonManifest(rawUrl, 5000, force);
+    const result = await probeAddonManifest(rawUrl, 8500, force);
     res.json(result);
   });
 
@@ -234,7 +347,7 @@ async function createServer() {
       force?: unknown;
     };
     const urls = Array.isArray(body.urls)
-      ? body.urls.filter((u): u is string => typeof u === 'string')
+      ? body.urls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
       : [];
     const force = body.force === true;
 
@@ -243,8 +356,46 @@ async function createServer() {
       return;
     }
 
-    const results = await probeManyAddonManifests(urls, 5000, force);
+    const results = await probeManyAddonManifests(urls, 8500, force);
     res.json({ results });
+  });
+
+  app.post('/api/catalogs/scan', express.json({ limit: '64kb' }), async (req: Request, res: Response) => {
+    setStremioJsonHeaders(res);
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      targets?: unknown;
+    };
+    const rawTargets = Array.isArray(body.targets) ? body.targets : [];
+    const targets: CatalogScanTarget[] = [];
+
+    for (const entry of rawTargets) {
+      if (!entry || typeof entry !== 'object') continue;
+      const obj = entry as Record<string, unknown>;
+      const addonUrl = typeof obj.addonUrl === 'string' ? obj.addonUrl.trim() : '';
+      const type = typeof obj.type === 'string' ? obj.type.trim() : '';
+      const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+      const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : id;
+      const addonName = typeof obj.addonName === 'string' ? obj.addonName.trim() : undefined;
+      if (!addonUrl || !type || !id) continue;
+      targets.push({ addonUrl, addonName, type, id, name });
+      if (targets.length >= 80) break;
+    }
+
+    if (targets.length === 0) {
+      res.json({
+        scannedAt: Date.now(),
+        durationMs: 0,
+        totalScanned: 0,
+        uniqueCount: 0,
+        duplicateCount: 0,
+        deadCount: 0,
+        items: [],
+      });
+      return;
+    }
+
+    const report = await scanCatalogsOverlap(targets);
+    res.json(report);
   });
 
   app.post('/api/profile-cache/invalidate', express.json({ limit: '8kb' }), (req: Request, res: Response) => {
@@ -255,6 +406,7 @@ async function createServer() {
     if (typeof body.profileId === 'string' && isValidProfileId(body.profileId)) {
       globalProfileCache.invalidate(body.profileId);
       clearPipelineResponseCache();
+      clearCatalogCache();
     }
     res.json({ ok: true });
   });
@@ -401,9 +553,31 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[StreamHub Lite] Servidor ativo em http://0.0.0.0:${PORT} (${IS_PROD ? 'production' : 'development'})`);
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    const publicUrl = normalizeBaseUrl(process.env.PUBLIC_URL);
+    const lanUrls = getLocalLanUrls(PORT);
+    console.log(`[StreamHub Lite] Servidor ativo em http://localhost:${PORT}/configure (${IS_PROD ? 'production' : 'development'})`);
+    if (lanUrls.length > 0) {
+      console.log(`[StreamHub Lite] Rede local (TV/Celular): ${lanUrls.map((u) => `${u}/configure`).join(' | ')}`);
+    }
+    if (publicUrl) {
+      console.log(`[StreamHub Lite] URL pública configurada: ${publicUrl}/configure`);
+    }
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[StreamHub Lite] Recebido ${signal}, encerrando servidor com segurança...`);
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 4000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 createServer().catch((err) => {

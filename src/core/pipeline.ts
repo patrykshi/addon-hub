@@ -13,11 +13,18 @@ import {
   type CanonicalMetadata,
 } from './metadata.ts';
 import {
+  AddonCircuitBreaker,
   StreamCache,
+  extractAddonBlockSignal,
   fetchWithFallback,
-  globalAddonWarmer,
+  globalAddonCircuitBreaker,
   globalStreamCache,
 } from './streamCache.ts';
+import {
+  buildManifestCatalogs,
+  type StremioManifestCatalog,
+} from './catalogs.ts';
+import { getKnownAddonIdPrefixes } from './probe.ts';
 
 export const HARD_GLOBAL_DEADLINE_MS = 8500;
 export const ATTEMPT_TIMEOUT_MS = 3800;
@@ -33,27 +40,35 @@ export interface StremioManifest {
   resources: string[];
   types: string[];
   idPrefixes: string[];
+  catalogs?: StremioManifestCatalog[];
   behaviorHints: {
     configurable: boolean;
     configurationRequired: boolean;
   };
 }
 
-export function buildManifest(): StremioManifest {
-  return {
+export function buildManifest(config?: StreamHubConfig): StremioManifest {
+  const catalogs = config ? buildManifestCatalogs(config) : [];
+  const baseTypes = ['movie', 'series', 'anime'];
+  const extraTypes = catalogs.map((c) => c.type).filter((t) => !baseTypes.includes(t));
+  const manifest: StremioManifest = {
     id: 'org.streamhub.lite',
     version: '1.0.0',
     name: 'StreamHub Lite',
     description:
-      'Agregador inteligente de streams com validação anti-erros de metadados para Nuvio e Stremio',
-    resources: ['stream'],
-    types: ['movie', 'series', 'anime'],
+      'Agregador inteligente de streams e catálogos para Nuvio e Stremio com proteção anti-erros e anti-duplicação',
+    resources: catalogs.length > 0 ? ['stream', 'catalog'] : ['stream'],
+    types: [...baseTypes, ...Array.from(new Set(extraTypes))],
     idPrefixes: ['tt', 'tmdb', 'kitsu'],
     behaviorHints: {
       configurable: true,
       configurationRequired: false,
     },
   };
+  if (catalogs.length > 0) {
+    manifest.catalogs = catalogs;
+  }
+  return manifest;
 }
 
 interface UpstreamStreamPayload {
@@ -123,21 +138,29 @@ function formatAxiosFailureReason(error: unknown, timeoutMs: number): string {
   return 'Erro de rede';
 }
 
-function isRetryableFailure(error: unknown): { retry: boolean; isHttp400Or404: boolean } {
-  if (!axios.isAxiosError(error)) {
-    return { retry: true, isHttp400Or404: false };
+function isRetryableFailure(error: unknown): { retry: boolean; isHttp400Or404: boolean; isBlocked: boolean } {
+  if (extractAddonBlockSignal(error) !== null) {
+    return { retry: false, isHttp400Or404: false, isBlocked: true };
   }
-  if (error.code === 'ERR_CANCELED') {
-    return { retry: false, isHttp400Or404: false };
+  if (!axios.isAxiosError(error)) {
+    return { retry: true, isHttp400Or404: false, isBlocked: false };
+  }
+  if (
+    error.code === 'ERR_CANCELED' ||
+    error.code === 'ECONNABORTED' ||
+    error.code === 'ETIMEDOUT'
+  ) {
+    return { retry: false, isHttp400Or404: false, isBlocked: false };
   }
   const status = error.response?.status;
   if (status === 400 || status === 404) {
-    return { retry: false, isHttp400Or404: true };
+    return { retry: false, isHttp400Or404: true, isBlocked: false };
   }
   if (status !== undefined) {
-    return { retry: status >= 500 || status === 429 || status === 403, isHttp400Or404: false };
+    // Nunca repetir em 401/403/429 (evita bloqueios por excesso de tentativas)
+    return { retry: status >= 500, isHttp400Or404: false, isBlocked: false };
   }
-  return { retry: true, isHttp400Or404: false };
+  return { retry: true, isHttp400Or404: false, isBlocked: false };
 }
 
 export async function fetchAddonWithRetry(
@@ -183,6 +206,10 @@ export async function fetchAddonWithRetry(
     }
 
     const classification = isRetryableFailure(firstError);
+    if (classification.isBlocked) {
+      throw firstError;
+    }
+
     const swappedUrl = swapPipeEncoding(url);
 
     if (!classification.retry && !swappedUrl) {
@@ -219,6 +246,55 @@ interface AggregatedCacheEntry {
 const aggregatedResponseCache = new Map<string, AggregatedCacheEntry>();
 const inFlightPipelines = new Map<string, Promise<PipelineResult>>();
 
+// Aprende prefixos de ID rejeitados com HTTP 404 (ex.: tmdb: em addons que só aceitam tt) para cortar requisições extras
+const UNSUPPORTED_PREFIX_TTL_MS = 60 * 60 * 1000;
+const learnedUnsupportedPrefixes = new Map<string, number>();
+
+function extractIdPrefixToken(mediaId: string): string {
+  const lower = mediaId.trim().toLowerCase();
+  if (lower.startsWith('tmdb:')) return 'tmdb:';
+  if (lower.startsWith('kitsu:')) return 'kitsu:';
+  if (lower.startsWith('tt')) return 'tt';
+  const colonIdx = lower.indexOf(':');
+  return colonIdx > 0 ? lower.slice(0, colonIdx + 1) : lower.slice(0, 4);
+}
+
+export function shouldAttemptAltIdForAddon(addonUrl: string, altId: string, now = Date.now()): boolean {
+  const lowerAlt = altId.trim().toLowerCase();
+  const knownPrefixes = getKnownAddonIdPrefixes(addonUrl);
+  if (knownPrefixes && knownPrefixes.length > 0) {
+    const matched = knownPrefixes.some((prefix) => lowerAlt.startsWith(prefix));
+    if (!matched) {
+      return false;
+    }
+  }
+
+  const prefixToken = extractIdPrefixToken(lowerAlt);
+  const learnedKey = `${addonUrl.trim()}::${prefixToken}`;
+  const learnedAt = learnedUnsupportedPrefixes.get(learnedKey);
+  if (learnedAt !== undefined) {
+    if (now - learnedAt <= UNSUPPORTED_PREFIX_TTL_MS) {
+      return false;
+    }
+    learnedUnsupportedPrefixes.delete(learnedKey);
+  }
+  return true;
+}
+
+function recordUnsupportedPrefix(addonUrl: string, mediaId: string, now = Date.now()): void {
+  const prefixToken = extractIdPrefixToken(mediaId);
+  const learnedKey = `${addonUrl.trim()}::${prefixToken}`;
+  if (learnedUnsupportedPrefixes.size >= 1000 && !learnedUnsupportedPrefixes.has(learnedKey)) {
+    const oldest = learnedUnsupportedPrefixes.keys().next().value;
+    if (oldest) learnedUnsupportedPrefixes.delete(oldest);
+  }
+  learnedUnsupportedPrefixes.set(learnedKey, now);
+}
+
+export function clearLearnedUnsupportedPrefixes(): void {
+  learnedUnsupportedPrefixes.clear();
+}
+
 function buildPipelineFlightKey(config: StreamHubConfig, type: string, cleanRawId: string): string {
   const addonsSig = config.addons.map((a) => `${a.url}|${a.name}`).join(';');
   const resSig = config.resolutions.join(',');
@@ -244,6 +320,7 @@ export async function runStreamPipeline(
   type: string,
   rawId: string,
   streamCache: StreamCache = globalStreamCache,
+  circuitBreaker: AddonCircuitBreaker = globalAddonCircuitBreaker,
 ): Promise<PipelineResult> {
   const cleanRawId = rawId.replace(/\.json$/i, '');
 
@@ -282,9 +359,6 @@ export async function runStreamPipeline(
   const executePipeline = async (): Promise<PipelineResult> => {
     const pipelineStartedAt = Date.now();
     const parsedId = parseRequestId(cleanRawId);
-
-    // Camada 5: Aquecimento não-bloqueante
-    globalAddonWarmer.warmAddons(config.addons);
 
     // Trava rígida de tempo para não estourar o timeout nativo do Stremio/Nuvio
     const safeTimeout = Math.min(Math.max(1500, config.timeoutMs || 6500), HARD_GLOBAL_DEADLINE_MS);
@@ -363,9 +437,50 @@ export async function runStreamPipeline(
     }
 
     const primaryEndpoint = getAddonStreamEndpoint(addon.url, type, initialBridge.primaryId);
+
+    // Circuit Breaker: se o addon devolveu 401/403/429 recentemente, evita insistir e usa cache stale se existir
+    const cooldown = circuitBreaker.getCooldown(addon.url);
+    if (cooldown) {
+      const staleHit = streamCache.getFallback(initialCacheKeys);
+      const waitSec = Math.max(1, Math.ceil(cooldown.remainingMs / 1000));
+      if (staleHit) {
+        settledOutcomes[index] = {
+          streams: staleHit.streams.map((item) => ({
+            addonName: addon.name,
+            stream: item.stream,
+          })),
+          diagnostic: {
+            name: addon.name,
+            url: addon.url,
+            endpoint: primaryEndpoint,
+            ok: true,
+            rawCount: staleHit.streams.length,
+            durationMs: Date.now() - addonStartedAt,
+            fromCache: true,
+            error: `Em pausa após ${cooldown.reason} (${waitSec}s, usando cache)`,
+          },
+        };
+      } else {
+        settledOutcomes[index] = {
+          streams: [],
+          diagnostic: {
+            name: addon.name,
+            url: addon.url,
+            endpoint: primaryEndpoint,
+            ok: false,
+            rawCount: 0,
+            durationMs: Date.now() - addonStartedAt,
+            error: `Em pausa após ${cooldown.reason} (${waitSec}s)`,
+          },
+        };
+      }
+      return;
+    }
+
     let lastEndpoint = primaryEndpoint;
     let primaryUrlUsed = primaryEndpoint;
     let primarySucceededEmpty = false;
+    let blockedByUpstream = false;
     let lastError: string | undefined;
 
     try {
@@ -406,17 +521,23 @@ export async function runStreamPipeline(
       primarySucceededEmpty = true;
     } catch (err) {
       lastError = formatAxiosFailureReason(err, perAttemptTimeoutMs);
+      const blockSignal = extractAddonBlockSignal(err);
+      if (blockSignal) {
+        blockedByUpstream = true;
+        circuitBreaker.recordBlock(addon.url, blockSignal);
+      }
     }
 
-    // Se retornou 0 streams OU falhou no ID primário, tenta imediatamente os IDs alternativos (tt <-> tmdb)
+    // Se retornou 0 streams OU falhou (mas NÃO foi bloqueio 401/403/429), tenta IDs alternativos suportados
     const elapsedSoFar = Date.now() - pipelineStartedAt;
-    if (!deadlineController.signal.aborted && elapsedSoFar < globalDeadlineMs - 800) {
+    if (!blockedByUpstream && !deadlineController.signal.aborted && elapsedSoFar < globalDeadlineMs - 800) {
       const currentMeta = resolvedMeta ?? (await safeMetadataPromise);
       const fullBridge = buildIdBridgeCandidates(parsedId, currentMeta);
       const allCacheKeys = buildCacheKeysForAddon(addon.url, fullBridge.cacheIds);
 
       for (const altId of fullBridge.alternateIds) {
         if (altId === initialBridge.primaryId) continue;
+        if (!shouldAttemptAltIdForAddon(addon.url, altId)) continue;
         const remainingMs = globalDeadlineMs - (Date.now() - pipelineStartedAt);
         if (remainingMs < 700 || deadlineController.signal.aborted) break;
 
@@ -450,6 +571,17 @@ export async function runStreamPipeline(
             return;
           }
         } catch (altErr) {
+          const altBlock = extractAddonBlockSignal(altErr);
+          if (altBlock) {
+            circuitBreaker.recordBlock(addon.url, altBlock);
+            if (!primarySucceededEmpty) {
+              lastError = formatAxiosFailureReason(altErr, perAttemptTimeoutMs);
+            }
+            break;
+          }
+          if (axios.isAxiosError(altErr) && altErr.response?.status === 404) {
+            recordUnsupportedPrefix(addon.url, altId);
+          }
           if (!primarySucceededEmpty) {
             lastError = formatAxiosFailureReason(altErr, perAttemptTimeoutMs);
           }

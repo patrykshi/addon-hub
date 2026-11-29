@@ -40,6 +40,25 @@ test('parseFirestoreProfileDoc decodes Firestore REST document into sanitized St
       languageMode: { stringValue: 'only_ptbr' },
       strictMetaMatch: { booleanValue: true },
       timeoutMs: { integerValue: '5000' },
+      catalogPageSize: { integerValue: '15' },
+      catalogs: {
+        arrayValue: {
+          values: [
+            {
+              mapValue: {
+                fields: {
+                  addonUrl: { stringValue: 'https://torrentio.strem.fun/manifest.json' },
+                  type: { stringValue: 'movie' },
+                  id: { stringValue: 'top_br' },
+                  name: { stringValue: 'Top BR' },
+                  mode: { stringValue: 'search_only' },
+                  mergeGroup: { stringValue: 'Populares' },
+                },
+              },
+            },
+          ],
+        },
+      },
     },
   });
 
@@ -51,6 +70,17 @@ test('parseFirestoreProfileDoc decodes Firestore REST document into sanitized St
   assert.equal(parsed.config.allowUnknownRes, false);
   assert.equal(parsed.config.languageMode, 'only_ptbr');
   assert.equal(parsed.config.timeoutMs, 5000);
+  assert.equal(parsed.config.catalogPageSize, 15);
+  assert.deepEqual(parsed.config.catalogs, [
+    {
+      addonUrl: 'https://torrentio.strem.fun/manifest.json',
+      type: 'movie',
+      id: 'top_br',
+      name: 'Top BR',
+      mode: 'search_only',
+      mergeGroup: 'Populares',
+    },
+  ]);
 });
 
 test('ProfileCache caches configs, respects TTL, and supports instant invalidation', () => {

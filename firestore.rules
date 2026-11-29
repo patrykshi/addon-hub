@@ -86,6 +86,8 @@ service cloud.firestore {
           'languageMode',
           'strictMetaMatch',
           'timeoutMs',
+          'catalogs',
+          'catalogPageSize',
           'createdAt',
           'updatedAt'
         ])
@@ -108,6 +110,7 @@ service cloud.firestore {
             && data.addons[0].name is string
             && data.addons[0].name.size() >= 1
             && data.addons[0].name.size() <= 64
+            && (!('logo' in data.addons[0]) || (data.addons[0].logo is string && data.addons[0].logo.size() <= 2048))
           )
         )
         && data.resolutions is list
@@ -120,6 +123,43 @@ service cloud.firestore {
         && data.timeoutMs is number
         && data.timeoutMs >= 1000
         && data.timeoutMs <= 30000
+        && (
+          !('catalogPageSize' in data)
+          || (data.catalogPageSize is number && data.catalogPageSize >= 10 && data.catalogPageSize <= 50)
+        )
+        && (
+          !('catalogs' in data)
+          || (
+            data.catalogs is list
+            && data.catalogs.size() <= 60
+            && (
+              data.catalogs.size() == 0
+              || (
+                data.catalogs[0] is map
+                && data.catalogs[0].keys().hasAll(['addonUrl', 'type', 'id', 'name', 'mode'])
+                && data.catalogs[0].keys().hasOnly(['addonUrl', 'type', 'id', 'name', 'mode', 'mergeGroup'])
+                && data.catalogs[0].addonUrl is string
+                && data.catalogs[0].addonUrl.size() >= 8
+                && data.catalogs[0].addonUrl.size() <= 2048
+                && data.catalogs[0].type is string
+                && data.catalogs[0].type.size() >= 1
+                && data.catalogs[0].type.size() <= 32
+                && data.catalogs[0].id is string
+                && data.catalogs[0].id.size() >= 1
+                && data.catalogs[0].id.size() <= 128
+                && data.catalogs[0].name is string
+                && data.catalogs[0].name.size() >= 1
+                && data.catalogs[0].name.size() <= 60
+                && data.catalogs[0].mode is string
+                && data.catalogs[0].mode in ['home', 'search_only']
+                && (
+                  !('mergeGroup' in data.catalogs[0])
+                  || (data.catalogs[0].mergeGroup is string && data.catalogs[0].mergeGroup.size() <= 60)
+                )
+              )
+            )
+          )
+        )
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -196,6 +236,8 @@ service cloud.firestore {
           'languageMode',
           'strictMetaMatch',
           'timeoutMs',
+          'catalogs',
+          'catalogPageSize',
           'updatedAt'
         ]);
       allow delete: if isVerifiedUser()
