@@ -1,10 +1,12 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, Check, Copy, Download, ExternalLink, Play, RefreshCw, Tv } from 'lucide-react';
+import type { AddonEntry } from '../core/config.ts';
 import type { StremioStream } from '../core/matcher.ts';
 import type { AddonFetchDiagnostic } from '../core/pipeline.ts';
-import type { TvM3uSummary } from '../core/tvM3uShared.ts';
+import type { TvChannelProbeReport, TvM3uSummary } from '../core/tvM3uShared.ts';
 
 interface LinkOutputPanelProps {
+  addons?: AddonEntry[];
   encodedConfig: string | null;
   activeProfileId: string | null;
   activeProfileName?: string;
@@ -40,6 +42,7 @@ interface ServerInfoResponse {
 }
 
 export const LinkOutputPanel: React.FC<LinkOutputPanelProps> = ({
+  addons = [],
   encodedConfig,
   activeProfileId,
   activeProfileName,
@@ -61,6 +64,10 @@ export const LinkOutputPanel: React.FC<LinkOutputPanelProps> = ({
   const [tvSummaryLoading, setTvSummaryLoading] = useState(false);
   const [tvSummary, setTvSummary] = useState<TvM3uSummary | null>(null);
   const [tvSummaryError, setTvSummaryError] = useState('');
+  const [tvProbeLoading, setTvProbeLoading] = useState(false);
+  const [tvProbeReport, setTvProbeReport] = useState<TvChannelProbeReport | null>(null);
+  const [tvProbeError, setTvProbeError] = useState('');
+  const [tvProbeFilter, setTvProbeFilter] = useState<'all' | 'online' | 'offline'>('all');
   const [testType, setTestType] = useState<'movie' | 'series'>('movie');
   const [testId, setTestId] = useState('tt0137523');
   const [testLoading, setTestLoading] = useState(false);
@@ -206,27 +213,250 @@ export const LinkOutputPanel: React.FC<LinkOutputPanelProps> = ({
     });
   };
 
-  const handleInspectTvChannels = async (forceRefresh = false) => {
-    if (!tvSummaryPath) return;
-    setTvSummaryLoading(true);
-    setTvSummaryError('');
-    try {
-      const url = forceRefresh ? `${tvSummaryPath}?refresh=1` : tvSummaryPath;
-      const response = await fetch(url);
-      const data = (await response.json()) as TvM3uSummary & { error?: string };
-      if (!response.ok || data.error) {
-        setTvSummaryError(data.error || 'Falha ao consultar canais de TV.');
-      } else {
-        setTvSummary(data);
+  const addonsSignature = useMemo(
+    () => addons.map((a) => `${a.url}|${a.name}`).join(';'),
+    [addons],
+  );
+
+  const runTvChannelProbe = useCallback(
+    async (force = false, signal?: AbortSignal) => {
+      if (addons.length === 0) return;
+      setTvProbeLoading(true);
+      setTvProbeError('');
+      try {
+        const response = await fetch('/api/tv/probe-channels', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ addons, maxChannels: 24, force }),
+          signal,
+        });
+        const data = (await response.json()) as TvChannelProbeReport & { error?: string };
+        if (signal?.aborted) return;
+        if (!response.ok || data.error) {
+          setTvProbeError(data.error || 'Falha ao sondar canais de TV.');
+        } else {
+          setTvProbeReport(data);
+        }
+      } catch (err) {
+        if (signal?.aborted) return;
+        setTvProbeError(
+          err instanceof Error ? err.message : 'Erro de rede ao sondar canais de TV.',
+        );
+      } finally {
+        if (!signal?.aborted) {
+          setTvProbeLoading(false);
+        }
       }
-    } catch (err) {
-      setTvSummaryError(
-        err instanceof Error ? err.message : 'Erro de rede ao consultar canais de TV.',
-      );
-    } finally {
-      setTvSummaryLoading(false);
+    },
+    [addons],
+  );
+
+  useEffect(() => {
+    if (tvCatalogsCount <= 0 || addons.length === 0) {
+      setTvProbeReport(null);
+      setTvProbeError('');
+      return;
+    }
+    const controller = new AbortController();
+    void runTvChannelProbe(false, controller.signal);
+    return () => {
+      controller.abort();
+    };
+  }, [addons.length, addonsSignature, runTvChannelProbe, tvCatalogsCount]);
+
+  const filteredProbedChannels = useMemo(() => {
+    if (!tvProbeReport) return [];
+    if (tvProbeFilter === 'all') return tvProbeReport.channels;
+    return tvProbeReport.channels.filter((ch) => ch.status === tvProbeFilter);
+  }, [tvProbeFilter, tvProbeReport]);
+
+  const handleInspectTvChannels = async (forceRefresh = false) => {
+    if (tvSummaryPath) {
+      setTvSummaryLoading(true);
+      setTvSummaryError('');
+      try {
+        const url = forceRefresh ? `${tvSummaryPath}?refresh=1` : tvSummaryPath;
+        const response = await fetch(url);
+        const data = (await response.json()) as TvM3uSummary & { error?: string };
+        if (!response.ok || data.error) {
+          setTvSummaryError(data.error || 'Falha ao consultar canais de TV.');
+        } else {
+          setTvSummary(data);
+        }
+      } catch (err) {
+        setTvSummaryError(
+          err instanceof Error ? err.message : 'Erro de rede ao consultar canais de TV.',
+        );
+      } finally {
+        setTvSummaryLoading(false);
+      }
+    }
+    if (addons.length > 0) {
+      await runTvChannelProbe(forceRefresh);
     }
   };
+
+  const renderTvProbeBlock = (heading: string, subtitle?: string) => (
+    <div className="space-y-3 text-left">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <Tv className="h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
+            <h3 className="text-sm font-semibold text-white">{heading}</h3>
+          </div>
+          {subtitle && (
+            <p className="mt-0.5 text-xs text-slate-400">{subtitle}</p>
+          )}
+        </div>
+
+        <button
+          type="button"
+          disabled={tvProbeLoading}
+          onClick={() => void runTvChannelProbe(true)}
+          className="inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#161E2E] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-blue-500/40 hover:text-white disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+        >
+          <RefreshCw
+            className={`h-3.5 w-3.5 shrink-0 ${tvProbeLoading ? 'animate-spin' : ''}`}
+            aria-hidden="true"
+          />
+          <span>{tvProbeLoading ? 'Sondando canais...' : 'Sondar novamente'}</span>
+        </button>
+      </div>
+
+      {tvProbeError && (
+        <p role="alert" className="text-xs text-rose-400">
+          {tvProbeError}
+        </p>
+      )}
+
+      {tvProbeLoading && !tvProbeReport && (
+        <div className="flex items-center gap-2.5 rounded-lg border border-white/[0.07] bg-[#0B0F17] px-3.5 py-3 text-xs text-slate-300">
+          <span className="h-2 w-2 rounded-full bg-blue-400 animate-pulse shrink-0" aria-hidden="true" />
+          <span>Sondando disponibilidade dos canais de TV detectados no servidor...</span>
+        </div>
+      )}
+
+      {tvProbeReport && (
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-slate-400 tabular-nums">
+              <span className="inline-flex items-center gap-1.5 font-medium text-emerald-300">
+                <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
+                {tvProbeReport.onlineCount} online
+              </span>
+              <span aria-hidden="true" className="text-slate-600">·</span>
+              <span className="inline-flex items-center gap-1.5 font-medium text-rose-300">
+                <span className="h-2 w-2 rounded-full bg-rose-400" aria-hidden="true" />
+                {tvProbeReport.offlineCount} offline
+              </span>
+              <span aria-hidden="true" className="text-slate-600">·</span>
+              <span>
+                {tvProbeReport.probedCount}
+                {tvProbeReport.truncated ? ` de ${tvProbeReport.totalChannels}` : ''}{' '}
+                {tvProbeReport.totalChannels === 1 ? 'canal' : 'canais'}
+              </span>
+              <span aria-hidden="true" className="text-slate-600">·</span>
+              <span className="font-mono text-slate-500">{tvProbeReport.durationMs} ms</span>
+            </div>
+
+            {tvProbeReport.channels.length > 0 && (
+              <div
+                role="tablist"
+                aria-label="Filtrar status dos canais de TV"
+                className="inline-flex items-center gap-1"
+              >
+                {(
+                  [
+                    { id: 'all', label: `Todos (${tvProbeReport.probedCount})` },
+                    { id: 'online', label: `Online (${tvProbeReport.onlineCount})` },
+                    { id: 'offline', label: `Offline (${tvProbeReport.offlineCount})` },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={tvProbeFilter === tab.id}
+                    onClick={() => setTvProbeFilter(tab.id)}
+                    className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer tabular-nums ${
+                      tvProbeFilter === tab.id
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-[#0B0F17] text-slate-400 hover:text-slate-200 border border-white/[0.07]'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {tvProbeReport.channels.length === 0 ? (
+            <p className="rounded-lg border border-white/[0.07] bg-[#0B0F17] px-3.5 py-3 text-xs text-slate-400">
+              Nenhum canal de TV retornou itens nesta sondagem.
+            </p>
+          ) : filteredProbedChannels.length === 0 ? (
+            <p className="rounded-lg border border-white/[0.07] bg-[#0B0F17] px-3.5 py-3 text-xs text-slate-400">
+              Nenhum canal neste filtro.
+            </p>
+          ) : (
+            <ul
+              aria-label="Status dos canais de TV detectados"
+              className="max-h-60 overflow-y-auto divide-y divide-white/[0.06] rounded-lg border border-white/[0.07] bg-[#0B0F17]"
+            >
+              {filteredProbedChannels.map((ch) => {
+                const isOnline = ch.status === 'online';
+                return (
+                  <li
+                    key={`${ch.addonIndex}::${ch.catalogType}::${ch.channelId}`}
+                    className="flex items-center justify-between gap-3 px-3.5 py-2 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-medium text-slate-100">{ch.name}</p>
+                      <p className="truncate text-[11px] text-slate-500">
+                        {ch.group} · {ch.addonName}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                      <span
+                        className={`h-2 w-2 rounded-full shrink-0 ${
+                          isOnline ? 'bg-emerald-400' : 'bg-rose-400'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span
+                        className={`font-medium ${
+                          isOnline ? 'text-emerald-300' : 'text-rose-300'
+                        }`}
+                      >
+                        {isOnline ? 'Online' : 'Offline'}
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-500">
+                        {isOnline
+                          ? `${ch.latencyMs}ms`
+                          : ch.error
+                            ? `· ${ch.error}`
+                            : `${ch.latencyMs}ms`}
+                      </span>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          {tvProbeReport.truncated && (
+            <p className="text-[11px] text-slate-500 tabular-nums">
+              Sondagem rápida limitada aos primeiros {tvProbeReport.probedCount} de{' '}
+              {tvProbeReport.totalChannels} canais para resposta imediata; todos os{' '}
+              {tvProbeReport.totalChannels} canais entram na lista M3U.
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
 
   const handleRunTest = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -331,40 +561,51 @@ export const LinkOutputPanel: React.FC<LinkOutputPanelProps> = ({
       )}
 
       {!hasReadyOutput ? (
-        <div className="mt-5 py-6 text-center">
-          <p className="text-sm font-medium text-slate-200">
-            {hasAddons
-              ? 'Pipeline pronto para gerar sua URL de instalação'
-              : 'Adicione pelo menos 1 addon para gerar seu link'}
-          </p>
-          <p className="mt-1 text-xs text-slate-500 max-w-md mx-auto">
-            {hasAddons
-              ? 'Gere uma URL Stateless agora mesmo ou salve um perfil na nuvem para obter um endereço permanente.'
-              : 'Volte para a etapa Fontes & Addons para escolher presets rápidos ou colar URLs de manifest.json.'}
-          </p>
+        <div className="mt-5 space-y-5">
+          {hasAddons && tvCatalogsCount > 0 && (
+            <div className="border-b border-white/[0.07] pb-5">
+              {renderTvProbeBlock(
+                'Sondagem Rápida dos Canais de TV',
+                'Verifique quais canais detectados estão online antes de gerar o link final e a lista M3U.',
+              )}
+            </div>
+          )}
 
-          <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
-            {hasAddons ? (
-              <button
-                type="button"
-                onClick={onGenerate}
-                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap cursor-pointer"
-              >
-                <RefreshCw className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>Gerar Link Stateless</span>
-              </button>
-            ) : (
-              onGoToAddons && (
+          <div className="py-4 text-center">
+            <p className="text-sm font-medium text-slate-200">
+              {hasAddons
+                ? 'Pipeline pronto para gerar sua URL de instalação'
+                : 'Adicione pelo menos 1 addon para gerar seu link'}
+            </p>
+            <p className="mt-1 text-xs text-slate-500 max-w-md mx-auto">
+              {hasAddons
+                ? 'Gere uma URL Stateless agora mesmo ou salve um perfil na nuvem para obter um endereço permanente.'
+                : 'Volte para a etapa Fontes & Addons para escolher presets rápidos ou colar URLs de manifest.json.'}
+            </p>
+
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+              {hasAddons ? (
                 <button
                   type="button"
-                  onClick={onGoToAddons}
-                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-blue-500/40 bg-blue-600/15 px-5 py-2.5 text-sm font-medium text-blue-200 transition-colors hover:bg-blue-600 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap cursor-pointer"
+                  onClick={onGenerate}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap cursor-pointer"
                 >
-                  <ArrowLeft className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>Ir para Fontes &amp; Addons</span>
+                  <RefreshCw className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>Gerar Link Stateless</span>
                 </button>
-              )
-            )}
+              ) : (
+                onGoToAddons && (
+                  <button
+                    type="button"
+                    onClick={onGoToAddons}
+                    className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-blue-500/40 bg-blue-600/15 px-5 py-2.5 text-sm font-medium text-blue-200 transition-colors hover:bg-blue-600 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap cursor-pointer"
+                  >
+                    <ArrowLeft className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>Ir para Fontes &amp; Addons</span>
+                  </button>
+                )
+              )}
+            </div>
           </div>
         </div>
       ) : (
@@ -730,7 +971,7 @@ export const LinkOutputPanel: React.FC<LinkOutputPanelProps> = ({
             )}
 
             {tvSummary && (
-              <div className="space-y-2.5 text-xs">
+              <div className="space-y-1.5 text-xs">
                 <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-slate-400 tabular-nums">
                   <span className="font-medium text-slate-200">
                     {tvSummary.totalChannels}{' '}
@@ -755,28 +996,12 @@ export const LinkOutputPanel: React.FC<LinkOutputPanelProps> = ({
                     {tvSummary.groups.length > 8 ? ` · +${tvSummary.groups.length - 8} mais` : ''}
                   </p>
                 )}
+              </div>
+            )}
 
-                {tvSummary.sampleChannels.length === 0 ? (
-                  <p className="text-slate-500">
-                    Nenhum canal de TV encontrado nos addons configurados no momento.
-                  </p>
-                ) : (
-                  <ul className="max-h-40 overflow-y-auto divide-y divide-white/[0.06] rounded-lg border border-white/[0.07] bg-[#0B0F17]">
-                    {tvSummary.sampleChannels.map((ch, idx) => (
-                      <li
-                        key={`${ch.addonName}-${ch.name}-${idx}`}
-                        className="flex items-center justify-between gap-3 px-3 py-2 text-[11px]"
-                      >
-                        <span className="truncate font-medium text-slate-200">{ch.name}</span>
-                        <span className="shrink-0 text-slate-400">
-                          {ch.group}
-                          <span aria-hidden="true" className="mx-1.5 text-slate-600">·</span>
-                          <span className="text-slate-500">{ch.addonName}</span>
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
+            {(tvCatalogsCount > 0 || tvProbeReport || tvProbeLoading) && (
+              <div className="border-t border-white/[0.06] pt-4">
+                {renderTvProbeBlock('Status dos Canais de TV')}
               </div>
             )}
           </div>

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
+import { resolveAllManifestCatalogRoutes } from './catalogs.ts';
 import {
-  buildSmartCatalogPlan,
-  resolveAllManifestCatalogRoutes,
-} from './catalogs.ts';
-import { countResolvedCatalogShelves } from './catalogShared.ts';
+  appendDiscoveredCatalogRules,
+  countResolvedCatalogShelves,
+} from './catalogShared.ts';
 import { DEFAULT_CONFIG, type StreamHubConfig } from './config.ts';
 import { buildManifest } from './pipeline.ts';
 import {
@@ -14,6 +14,7 @@ import {
   isSafePublicHttpUrl,
   parseTvCatalogMetas,
   pickBestLiveHttpStream,
+  probeTvChannelsForConfig,
   rewriteHlsManifestUrls,
   sanitizeProxyHeaders,
 } from './tvM3u.ts';
@@ -82,26 +83,22 @@ test('TV catalogs are automatically disabled from Stremio manifest, routes, smar
   assert.equal(counts.totalShelves, 1);
   assert.equal(counts.homeShelves, 1);
 
-  const smartPlan = buildSmartCatalogPlan([
+  const exposedRules = appendDiscoveredCatalogRules([], [
     {
-      key: 'https://hybrid.example.com/manifest.json::movie::pop_movies',
       addonUrl: 'https://hybrid.example.com/manifest.json',
-      addonName: 'HybridTV',
       type: 'movie',
       id: 'pop_movies',
-      defaultName: 'Populares',
+      name: 'Populares',
     },
     {
-      key: 'https://hybrid.example.com/manifest.json::tv::br_channels',
       addonUrl: 'https://hybrid.example.com/manifest.json',
-      addonName: 'HybridTV',
       type: 'tv',
       id: 'br_channels',
-      defaultName: 'Canais Brasil',
+      name: 'Canais Brasil',
     },
   ]);
-  assert.equal(smartPlan.length, 1);
-  assert.equal(smartPlan[0].type, 'movie');
+  assert.equal(exposedRules.length, 1);
+  assert.equal(exposedRules[0].type, 'movie');
 });
 
 test('encodeTvChannelId and decodeTvChannelId round-trip complex IDs and strip .m3u8 suffix', () => {
@@ -164,6 +161,7 @@ test('isSafePublicHttpUrl and pickBestLiveHttpStream prefer HLS/HD and block SSR
       title: '1080p PT-BR',
       url: 'https://cdn.example.com/live/master.m3u8',
       behaviorHints: {
+        notWebReady: true,
         proxyHeaders: {
           request: {
             Referer: 'https://player.example.com/',
@@ -177,6 +175,7 @@ test('isSafePublicHttpUrl and pickBestLiveHttpStream prefer HLS/HD and block SSR
 
   assert.ok(picked);
   assert.equal(picked.url, 'https://cdn.example.com/live/master.m3u8');
+  assert.equal(picked.notWebReady, true);
   assert.deepEqual(picked.proxyHeaders, {
     Referer: 'https://player.example.com/',
     'User-Agent': 'CustomTV/1.0',
@@ -288,6 +287,97 @@ test('generateM3uPlaylistForConfig converts TV catalogs from hybrid addon into M
     assert.ok(content.includes('group-title="Abertos"'));
     assert.ok(content.includes('group-title="Esportes"'));
     assert.ok(content.includes('http://192.168.1.50:3000/p/profile_test_1234567890/tv/play/0/tv/'));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    clearTvM3uCache();
+  }
+});
+
+test('probeTvChannelsForConfig reports online/offline per channel and blocks private stream hosts by default', async () => {
+  clearTvM3uCache();
+  let baseUrl = '';
+
+  const server = http.createServer((req, res) => {
+    if (req.url === '/manifest.json') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          id: 'test.probe.tv',
+          version: '1.0.0',
+          name: 'Probe TV Addon',
+          resources: ['catalog', 'stream'],
+          types: ['tv'],
+          catalogs: [{ type: 'tv', id: 'live_br', name: 'Canais Brasil' }],
+        }),
+      );
+      return;
+    }
+    if (req.url === '/catalog/tv/live_br.json') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          metas: [
+            { id: 'ch_ok', type: 'tv', name: 'Globo HD', genres: ['Abertos'] },
+            { id: 'ch_404', type: 'tv', name: 'Canal Fora', genres: ['Esportes'] },
+            { id: 'ch_empty', type: 'tv', name: 'Sem Fonte', genres: ['Filmes'] },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === '/stream/tv/ch_ok.json') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ streams: [{ name: 'HLS', url: `${baseUrl}/live/ok.m3u8` }] }));
+      return;
+    }
+    if (req.url === '/stream/tv/ch_404.json') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ streams: [{ name: 'HLS', url: `${baseUrl}/live/missing.m3u8` }] }));
+      return;
+    }
+    if (req.url === '/stream/tv/ch_empty.json') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ streams: [] }));
+      return;
+    }
+    if (req.url === '/live/ok.m3u8') {
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+      res.statusCode = 200;
+      res.end('#EXTM3U\n#EXT-X-VERSION:3\n');
+      return;
+    }
+    res.statusCode = 404;
+    res.end('Not found');
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  baseUrl = `http://127.0.0.1:${address.port}`;
+
+  try {
+    const config: StreamHubConfig = {
+      ...DEFAULT_CONFIG,
+      addons: [{ url: `${baseUrl}/manifest.json`, name: 'Probe TV Addon' }],
+    };
+
+    const report = await probeTvChannelsForConfig(config, '', {
+      forceRefresh: true,
+      allowUnsafeUrlForTesting: true,
+    });
+
+    assert.equal(report.totalChannels, 3);
+    assert.equal(report.probedCount, 3);
+    assert.equal(report.onlineCount, 1);
+    assert.equal(report.offlineCount, 2);
+    assert.equal(report.channels.find((c) => c.channelId === 'ch_ok')?.status, 'online');
+    assert.equal(report.channels.find((c) => c.channelId === 'ch_404')?.status, 'offline');
+    assert.equal(report.channels.find((c) => c.channelId === 'ch_empty')?.status, 'offline');
+
+    // Modo produção (padrão) bloqueia URLs loopback/privadas para proteger contra SSRF
+    const prodReport = await probeTvChannelsForConfig(config, '', { forceRefresh: true });
+    assert.equal(prodReport.onlineCount, 0);
+    assert.equal(prodReport.offlineCount, 3);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     clearTvM3uCache();

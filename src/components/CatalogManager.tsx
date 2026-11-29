@@ -1,20 +1,14 @@
-import React, { useMemo, useState } from 'react';
 import {
-  Check,
-  ChevronDown,
-  ChevronUp,
-  GitMerge,
+  CheckSquare,
   Layers,
-  List,
-  Loader2,
-  Pencil,
-  ScanSearch,
-  Sparkles,
-  Trash2,
+  Merge,
+  Search,
+  Square,
   Tv,
-  Unlink2,
+  Unlink,
   X,
 } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
 import {
   DEFAULT_CATALOG_PAGE_SIZE,
   type AddonEntry,
@@ -23,1304 +17,947 @@ import {
   type StreamHubConfig,
 } from '../core/config.ts';
 import {
-  analyzeCatalogSemantics,
-  buildSmartCatalogPlan,
-  cleanCatalogDisplayName,
+  MAX_CATALOG_RULES,
+  appendDiscoveredCatalogRules,
+  applyManualMergeGroup,
+  countResolvedCatalogShelves,
+  dissolveManualMergeGroup,
   makeCatalogItemKey,
-  materializeSmartPlanToRules,
-  type CatalogScanItemResult,
-  type CatalogScanReport,
-  type SmartCatalogInput,
+  renameManualMergeGroup,
+  type DiscoveredCatalogInput,
 } from '../core/catalogShared.ts';
-import { isTvCatalog } from '../core/tvM3uShared.ts';
+import { isTvCatalog, isTvCatalogRule } from '../core/tvM3uShared.ts';
 import type { AddonProbeState } from './AddonManager.tsx';
 
 interface CatalogManagerProps {
   addons: AddonEntry[];
   probeMap: Record<string, AddonProbeState>;
   config: StreamHubConfig;
-  onChange: (updater: (prev: StreamHubConfig) => StreamHubConfig) => void;
-  defaultExpanded?: boolean;
+  onChange: (next: StreamHubConfig) => void;
   onGoToM3u?: () => void;
 }
 
-interface DiscoveredCatalogItem extends SmartCatalogInput {
-  clusterKey: string;
-  platformLabel: string | null;
-  intentLabel: string | null;
-  genreLabel: string | null;
+interface CatalogRowItem {
+  key: string;
+  addonUrl: string;
+  addonName: string;
+  type: string;
+  id: string;
+  defaultName: string;
+  searchRequired: boolean;
   rule?: CatalogRule;
 }
 
-interface DisplayShelf {
-  id: string;
+interface ManualMergeGroupSummary {
+  key: string;
   type: string;
   name: string;
-  mode: 'disabled' | CatalogDisplayMode;
-  isMerged: boolean;
-  isActive: boolean;
-  isDead: boolean;
-  mergeReason?: string;
-  platformLabel?: string | null;
-  intentLabel?: string | null;
-  genreLabel?: string | null;
-  overlapPct?: number;
-  items: DiscoveredCatalogItem[];
+  mode: CatalogDisplayMode;
+  memberCount: number;
+  addonNames: string[];
 }
 
-type ViewMode = 'shelves' | 'raw';
-type ShelfFilterTab = 'all' | 'active' | 'merged' | 'inactive' | 'dead';
+type StatusFilter = 'all' | 'active' | 'merged' | 'inactive';
 
-const TYPE_LABEL_MAP: Record<string, string> = {
-  movie: 'Filme',
-  series: 'Série',
-  anime: 'Anime',
-  tv: 'TV',
-  channel: 'Canal',
-};
+const PAGE_SIZE_OPTIONS = [15, 20, 30, 40];
+
+function formatTypeLabel(type: string): string {
+  const lower = type.toLowerCase();
+  if (lower === 'movie') return 'Filmes';
+  if (lower === 'series') return 'Séries';
+  if (lower === 'anime') return 'Animes';
+  if (lower === 'tv') return 'TV';
+  if (lower === 'channel') return 'Canais';
+  return type.charAt(0).toUpperCase() + type.slice(1);
+}
 
 export const CatalogManager: React.FC<CatalogManagerProps> = ({
   addons,
   probeMap,
   config,
   onChange,
-  defaultExpanded = true,
   onGoToM3u,
 }) => {
-  const [expanded, setExpanded] = useState(defaultExpanded);
-  const [viewMode, setViewMode] = useState<ViewMode>('shelves');
-  const [filterTab, setFilterTab] = useState<ShelfFilterTab>('all');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [addonFilter, setAddonFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [scanning, setScanning] = useState(false);
-  const [scanError, setScanError] = useState('');
-  const [scanReport, setScanReport] = useState<CatalogScanReport | null>(null);
-  const [smartFeedback, setSmartFeedback] = useState('');
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
+  const [mergeNameInput, setMergeNameInput] = useState('');
+  const [editingGroupKey, setEditingGroupKey] = useState<string | null>(null);
+  const [editingGroupDraft, setEditingGroupDraft] = useState('');
 
-  // Controle de edição/expansão por prateleira
-  const [expandedShelfIds, setExpandedShelfIds] = useState<Record<string, boolean>>({});
-  const [renamingShelfId, setRenamingShelfId] = useState<string | null>(null);
-  const [renameDraft, setRenameDraft] = useState('');
-  const [customGroupDrafts, setCustomGroupDrafts] = useState<Record<string, string>>({});
+  const configuredRules = useMemo(
+    () => (config.catalogs || []).filter((rule) => !isTvCatalogRule(rule)),
+    [config.catalogs],
+  );
 
-  const savedRules = config.catalogs || [];
-  const pageSize = config.catalogPageSize ?? DEFAULT_CATALOG_PAGE_SIZE;
-
-  const { discoveredList, discoveredTvCatalogs } = useMemo<{
-    discoveredList: DiscoveredCatalogItem[];
-    discoveredTvCatalogs: Array<{ key: string; addonName: string; catalogName: string; type: string }>;
-  }>(() => {
-    const addonNameByUrl = new Map<string, string>();
-    for (const addon of addons) {
-      addonNameByUrl.set(addon.url, addon.name);
+  const ruleMap = useMemo(() => {
+    const map = new Map<string, CatalogRule>();
+    for (const rule of configuredRules) {
+      map.set(makeCatalogItemKey(rule.addonUrl, rule.type, rule.id), rule);
     }
+    return map;
+  }, [configuredRules]);
 
-    const ruleByKey = new Map<string, CatalogRule>();
-    for (const rule of savedRules) {
-      if (isTvCatalog(rule.type, rule.id, rule.name)) continue;
-      ruleByKey.set(makeCatalogItemKey(rule.addonUrl, rule.type, rule.id), rule);
+  const addonNameByUrl = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const addon of addons) {
+      map.set(addon.url, addon.name);
     }
+    return map;
+  }, [addons]);
 
-    const items: DiscoveredCatalogItem[] = [];
-    const tvCatalogs: Array<{ key: string; addonName: string; catalogName: string; type: string }> = [];
-    const seenKeys = new Set<string>();
+  const { rows, discoveredTvCatalogs } = useMemo(() => {
+    const list: CatalogRowItem[] = [];
+    const seen = new Set<string>();
+    const tvList: Array<{ addonName: string; catalogName: string }> = [];
+    const seenTv = new Set<string>();
 
     for (const addon of addons) {
-      const probe = probeMap[addon.url];
-      const upstreamCatalogs = probe?.catalogs || [];
-      for (const cat of upstreamCatalogs) {
+      const probedCatalogs = probeMap[addon.url]?.catalogs || [];
+      for (const cat of probedCatalogs) {
         const key = makeCatalogItemKey(addon.url, cat.type, cat.id);
-        if (seenKeys.has(key)) continue;
-        seenKeys.add(key);
-        const defaultName = cat.name || cat.id;
-
-        if (isTvCatalog(cat.type, cat.id, defaultName)) {
-          tvCatalogs.push({
-            key,
-            addonName: addon.name,
-            catalogName: cleanCatalogDisplayName(defaultName),
-            type: cat.type,
-          });
+        if (isTvCatalog(cat.type, cat.id, cat.name)) {
+          if (!seenTv.has(key)) {
+            seenTv.add(key);
+            tvList.push({
+              addonName: addon.name,
+              catalogName: cat.name?.trim() || cat.id,
+            });
+          }
           continue;
         }
-
-        const sem = analyzeCatalogSemantics(cat.type, defaultName);
-        const rule = ruleByKey.get(key);
-        items.push({
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const defaultName = cat.name?.trim() || cat.id;
+        list.push({
           key,
           addonUrl: addon.url,
           addonName: addon.name,
           type: cat.type,
           id: cat.id,
           defaultName,
-          clusterKey: sem.clusterKey,
-          platformLabel: sem.platformLabel,
-          intentLabel: sem.intentLabel,
-          genreLabel: sem.genreLabel,
-          existingRule: rule,
-          rule,
+          searchRequired: Boolean(cat.searchRequired),
+          rule: ruleMap.get(key),
         });
       }
     }
 
-    // Garante visibilidade para regras salvas VOD caso algum addon ainda não tenha terminado o probe
-    for (const rule of savedRules) {
-      if (isTvCatalog(rule.type, rule.id, rule.name)) continue;
+    // Preserva regras salvas cujos manifestos ainda não responderam ao probe
+    for (const rule of configuredRules) {
       const key = makeCatalogItemKey(rule.addonUrl, rule.type, rule.id);
-      if (seenKeys.has(key)) continue;
-      seenKeys.add(key);
-      const defaultName = rule.name || rule.id;
-      const sem = analyzeCatalogSemantics(rule.type, defaultName);
-      items.push({
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push({
         key,
         addonUrl: rule.addonUrl,
         addonName: addonNameByUrl.get(rule.addonUrl) || 'Addon',
         type: rule.type,
         id: rule.id,
-        defaultName,
-        clusterKey: sem.clusterKey,
-        platformLabel: sem.platformLabel,
-        intentLabel: sem.intentLabel,
-        genreLabel: sem.genreLabel,
-        existingRule: rule,
+        defaultName: rule.name,
+        searchRequired: rule.mode === 'search_only',
         rule,
       });
     }
 
-    return { discoveredList: items, discoveredTvCatalogs: tvCatalogs };
-  }, [addons, probeMap, savedRules]);
+    return { rows: list, discoveredTvCatalogs: tvList };
+  }, [addons, addonNameByUrl, configuredRules, probeMap, ruleMap]);
 
-  const discoveredByKey = useMemo(() => {
-    const map = new Map<string, DiscoveredCatalogItem>();
-    for (const item of discoveredList) {
-      map.set(item.key, item);
-    }
-    return map;
-  }, [discoveredList]);
+  const manualGroups = useMemo<ManualMergeGroupSummary[]>(() => {
+    const grouped = new Map<
+      string,
+      { type: string; name: string; mode: CatalogDisplayMode; memberCount: number; addons: Set<string> }
+    >();
 
-  const scanByKey = useMemo(() => {
-    const map = new Map<string, CatalogScanItemResult>();
-    if (!scanReport) return map;
-    for (const item of scanReport.items) {
-      map.set(makeCatalogItemKey(item.addonUrl, item.type, item.id), item);
-    }
-    return map;
-  }, [scanReport]);
-
-  // Monta prateleiras finais (regras ativas agrupadas + sugestões inteligentes para itens ainda desativados)
-  const shelves = useMemo<DisplayShelf[]>(() => {
-    const result: DisplayShelf[] = [];
-    const groupedActiveMap = new Map<string, DisplayShelf>();
-    const inactiveItems: DiscoveredCatalogItem[] = [];
-
-    for (const item of discoveredList) {
-      if (!item.rule) {
-        inactiveItems.push(item);
-        continue;
-      }
-
-      const cleanGroup = item.rule.mergeGroup?.trim();
-      if (cleanGroup) {
-        const groupKey = `${item.type.toLowerCase()}::${cleanGroup.toLowerCase()}`;
-        const existing = groupedActiveMap.get(groupKey);
-        if (existing) {
-          existing.items.push(item);
-          if (item.rule.mode === 'home') {
-            existing.mode = 'home';
-          }
-        } else {
-          const shelf: DisplayShelf = {
-            id: `active-grp::${groupKey}`,
-            type: item.type,
-            name: cleanGroup,
-            mode: item.rule.mode,
-            isMerged: true,
-            isActive: true,
-            isDead: false,
-            platformLabel: item.platformLabel,
-            intentLabel: item.intentLabel,
-            genreLabel: item.genreLabel,
-            items: [item],
-          };
-          groupedActiveMap.set(groupKey, shelf);
-          result.push(shelf);
-        }
+    for (const rule of configuredRules) {
+      const cleanGroup = rule.mergeGroup?.trim();
+      if (!cleanGroup) continue;
+      const gKey = `${rule.type.toLowerCase()}::${cleanGroup.toLowerCase()}`;
+      const existing = grouped.get(gKey);
+      const addonLabel = addonNameByUrl.get(rule.addonUrl) || 'Addon';
+      if (existing) {
+        existing.memberCount += 1;
+        existing.addons.add(addonLabel);
+        if (rule.mode === 'home') existing.mode = 'home';
       } else {
-        const scan = scanByKey.get(item.key);
-        result.push({
-          id: `active-single::${item.key}`,
-          type: item.type,
-          name: item.rule.name || cleanCatalogDisplayName(item.defaultName),
-          mode: item.rule.mode,
-          isMerged: false,
-          isActive: true,
-          isDead: scan?.recommendedAction === 'dead',
-          platformLabel: item.platformLabel,
-          intentLabel: item.intentLabel,
-          genreLabel: item.genreLabel,
-          items: [item],
+        grouped.set(gKey, {
+          type: rule.type,
+          name: cleanGroup,
+          mode: rule.mode,
+          memberCount: 1,
+          addons: new Set([addonLabel]),
         });
       }
     }
 
-    // Corrige isMerged para grupos que ficaram com apenas 1 item
-    for (const shelf of result) {
-      if (shelf.items.length > 1) {
-        shelf.isMerged = true;
-      }
-    }
+    return Array.from(grouped.entries()).map(([key, value]) => ({
+      key,
+      type: value.type,
+      name: value.name,
+      mode: value.mode,
+      memberCount: value.memberCount,
+      addonNames: Array.from(value.addons),
+    }));
+  }, [addonNameByUrl, configuredRules]);
 
-    // Para itens desativados, usa o planejador inteligente para já mostrar sugestões agrupadas
-    if (inactiveItems.length > 0) {
-      const smartInactivePlan = buildSmartCatalogPlan(inactiveItems, scanReport);
-      for (const proposal of smartInactivePlan) {
-        const hydrated = proposal.items
-          .map((i) => discoveredByKey.get(i.key))
-          .filter((i): i is DiscoveredCatalogItem => Boolean(i));
-        if (hydrated.length === 0) continue;
-        result.push({
-          id: `inactive::${proposal.id}`,
-          type: proposal.type,
-          name: proposal.suggestedName,
-          mode: 'disabled',
-          isMerged: hydrated.length > 1,
-          isActive: false,
-          isDead: Boolean(proposal.isDead),
-          mergeReason: proposal.mergeReason,
-          platformLabel: proposal.platformLabel,
-          intentLabel: proposal.intentLabel,
-          genreLabel: proposal.genreLabel,
-          overlapPct: proposal.overlapPct,
-          items: hydrated,
-        });
-      }
-    }
-
-    return result;
-  }, [discoveredByKey, discoveredList, scanByKey, scanReport]);
-
-  const activeShelvesCount = shelves.filter((s) => s.isActive).length;
-  const homeShelvesCount = shelves.filter((s) => s.mode === 'home').length;
-  const searchOnlyShelvesCount = shelves.filter((s) => s.mode === 'search_only').length;
-  const mergedShelvesCount = shelves.filter((s) => s.items.length > 1).length;
-  const inactiveShelvesCount = shelves.filter((s) => !s.isActive && !s.isDead).length;
-  const deadShelvesCount = shelves.filter((s) => s.isDead).length;
-  const activeRulesCount = savedRules.length;
-
-  // Nomes de grupos ativos por tipo (para menu "Mover para prateleira...")
-  const existingGroupsByType = useMemo(() => {
+  const groupNamesByType = useMemo(() => {
     const map = new Map<string, string[]>();
-    for (const shelf of shelves) {
-      if (!shelf.isActive) continue;
-      const list = map.get(shelf.type) || [];
-      if (!list.includes(shelf.name)) {
-        list.push(shelf.name);
-      }
-      map.set(shelf.type, list);
+    for (const g of manualGroups) {
+      const t = g.type.toLowerCase();
+      const arr = map.get(t) || [];
+      arr.push(g.name);
+      map.set(t, arr);
     }
     return map;
-  }, [shelves]);
+  }, [manualGroups]);
 
-  const filteredShelves = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
-    return shelves.filter((shelf) => {
-      if (filterTab === 'active' && !shelf.isActive) return false;
-      if (filterTab === 'merged' && shelf.items.length <= 1) return false;
-      if (filterTab === 'inactive' && (shelf.isActive || shelf.isDead)) return false;
-      if (filterTab === 'dead' && !shelf.isDead) return false;
+  const shelfCounts = useMemo(
+    () => countResolvedCatalogShelves(configuredRules),
+    [configuredRules],
+  );
 
-      if (!query) return true;
-      const haystack = [
-        shelf.name,
-        shelf.type,
-        TYPE_LABEL_MAP[shelf.type] || '',
-        shelf.platformLabel || '',
-        shelf.intentLabel || '',
-        shelf.genreLabel || '',
-        ...shelf.items.map((i) => `${i.defaultName} ${i.addonName}`),
-      ]
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(query);
+  const activeRowsCount = useMemo(
+    () => rows.filter((item) => Boolean(item.rule)).length,
+    [rows],
+  );
+  const mergedRowsCount = useMemo(
+    () => rows.filter((item) => Boolean(item.rule?.mergeGroup?.trim())).length,
+    [rows],
+  );
+  const inactiveRowsCount = Math.max(0, rows.length - activeRowsCount);
+
+  const updateRules = (nextRules: CatalogRule[]) => {
+    const cleanRules = nextRules.filter((r) => !isTvCatalogRule(r)).slice(0, MAX_CATALOG_RULES);
+    onChange({
+      ...config,
+      catalogs: cleanRules.length > 0 ? cleanRules : undefined,
     });
-  }, [filterTab, searchQuery, shelves]);
+  };
 
-  const filteredRawItems = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
-    return discoveredList.filter((item) => {
-      const scan = scanByKey.get(item.key);
-      if (filterTab === 'active' && !item.rule) return false;
-      if (filterTab === 'merged' && !item.rule?.mergeGroup) return false;
-      if (filterTab === 'inactive' && item.rule) return false;
-      if (filterTab === 'dead' && scan?.recommendedAction !== 'dead') return false;
+  const handleSetRowMode = (item: CatalogRowItem, nextMode: CatalogDisplayMode | 'off') => {
+    if (nextMode === 'off') {
+      updateRules(
+        configuredRules.filter(
+          (r) => makeCatalogItemKey(r.addonUrl, r.type, r.id) !== item.key,
+        ),
+      );
+      return;
+    }
 
-      if (!query) return true;
-      const haystack = `${item.rule?.name || item.defaultName} ${item.addonName} ${item.type} ${item.id} ${item.rule?.mergeGroup || ''}`.toLowerCase();
-      return haystack.includes(query);
-    });
-  }, [discoveredList, filterTab, scanByKey, searchQuery]);
+    if (item.rule) {
+      updateRules(
+        configuredRules.map((r) =>
+          makeCatalogItemKey(r.addonUrl, r.type, r.id) === item.key
+            ? { ...r, mode: nextMode }
+            : r,
+        ),
+      );
+      return;
+    }
 
-  const applySmartOrganization = (reportToUse: CatalogScanReport | null) => {
-    if (discoveredList.length === 0) return;
-    const plan = buildSmartCatalogPlan(discoveredList, reportToUse);
-    const nextRules = materializeSmartPlanToRules(plan, 'home');
-    const mergedCount = plan.filter((p) => !p.isDead && p.items.length > 1).length;
-    const liveShelfCount = plan.filter((p) => !p.isDead).length;
-    const deadCount = plan.filter((p) => p.isDead).length;
+    if (configuredRules.length >= MAX_CATALOG_RULES) return;
+    updateRules([
+      ...configuredRules,
+      {
+        addonUrl: item.addonUrl,
+        type: item.type,
+        id: item.id,
+        name: item.defaultName.slice(0, 60),
+        mode: nextMode,
+      },
+    ]);
+  };
 
-    onChange((prev) => ({
-      ...prev,
-      catalogs: nextRules,
-    }));
+  const handleRenameRow = (item: CatalogRowItem, rawName: string) => {
+    const trimmed = rawName.slice(0, 60);
+    if (item.rule) {
+      updateRules(
+        configuredRules.map((r) =>
+          makeCatalogItemKey(r.addonUrl, r.type, r.id) === item.key
+            ? { ...r, name: trimmed }
+            : r,
+        ),
+      );
+      return;
+    }
 
-    setSmartFeedback(
-      `${liveShelfCount} ${liveShelfCount === 1 ? 'prateleira organizada' : 'prateleiras organizadas'}${
-        mergedCount > 0 ? ` · ${mergedCount} ${mergedCount === 1 ? 'mesclagem automática' : 'mesclagens automáticas'}` : ''
-      }${deadCount > 0 ? ` · ${deadCount} vazios/offline ignorados` : ''}.`,
+    if (!trimmed.trim() || configuredRules.length >= MAX_CATALOG_RULES) return;
+    updateRules([
+      ...configuredRules,
+      {
+        addonUrl: item.addonUrl,
+        type: item.type,
+        id: item.id,
+        name: trimmed,
+        mode: item.searchRequired ? 'search_only' : 'home',
+      },
+    ]);
+  };
+
+  const handleAssignRowGroup = (item: CatalogRowItem, groupName: string) => {
+    const cleanGroup = groupName.trim().slice(0, 60);
+    if (!item.rule) {
+      if (!cleanGroup || configuredRules.length >= MAX_CATALOG_RULES) return;
+      updateRules([
+        ...configuredRules,
+        {
+          addonUrl: item.addonUrl,
+          type: item.type,
+          id: item.id,
+          name: item.defaultName.slice(0, 60),
+          mode: item.searchRequired ? 'search_only' : 'home',
+          mergeGroup: cleanGroup,
+        },
+      ]);
+      return;
+    }
+
+    updateRules(
+      configuredRules.map((r) => {
+        if (makeCatalogItemKey(r.addonUrl, r.type, r.id) !== item.key) return r;
+        if (!cleanGroup) {
+          const { mergeGroup: _removed, ...rest } = r;
+          return rest;
+        }
+        return { ...r, mergeGroup: cleanGroup };
+      }),
     );
   };
 
-  const handleSmartScanAndMerge = async () => {
-    if (discoveredList.length === 0) return;
-    setExpanded(true);
-    setScanning(true);
-    setScanError('');
-    setSmartFeedback('');
-
-    try {
-      const targets = discoveredList.slice(0, 80).map((item) => ({
-        addonUrl: item.addonUrl,
-        addonName: item.addonName,
-        type: item.type,
-        id: item.id,
-        name: item.rule?.name || item.defaultName,
-      }));
-      const response = await fetch('/api/catalogs/scan', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ targets }),
-      });
-      if (!response.ok) {
-        throw new Error('Falha ao analisar catálogos no servidor.');
-      }
-      const report = (await response.json()) as CatalogScanReport;
-      setScanReport(report);
-      applySmartOrganization(report);
-    } catch (err) {
-      setScanError(
-        err instanceof Error ? err.message : 'Erro ao executar análise inteligente.',
-      );
-    } finally {
-      setScanning(false);
-    }
-  };
-
-  const handleSetShelfMode = (shelf: DisplayShelf, nextMode: 'disabled' | CatalogDisplayMode) => {
-    const shelfKeys = new Set(shelf.items.map((i) => i.key));
-    onChange((prev) => {
-      const current = prev.catalogs || [];
-      const kept = current.filter(
-        (r) => !shelfKeys.has(makeCatalogItemKey(r.addonUrl, r.type, r.id)),
-      );
-
-      if (nextMode === 'disabled') {
-        return { ...prev, catalogs: kept };
-      }
-
-      const additions: CatalogRule[] = [];
-      const shouldUseMergeGroup = shelf.items.length > 1;
-      for (const item of shelf.items) {
-        if (kept.length + additions.length >= 60) break;
-        additions.push({
-          addonUrl: item.addonUrl,
-          type: item.type,
-          id: item.id,
-          name: shouldUseMergeGroup
-            ? item.rule?.name || cleanCatalogDisplayName(item.defaultName)
-            : shelf.name,
-          mode: nextMode,
-          ...(shouldUseMergeGroup ? { mergeGroup: shelf.name } : {}),
-        });
-      }
-      return { ...prev, catalogs: [...kept, ...additions] };
-    });
-  };
-
-  const handleCommitShelfRename = (shelf: DisplayShelf) => {
-    const cleanName = renameDraft.trim().slice(0, 60);
-    setRenamingShelfId(null);
-    if (!cleanName || cleanName === shelf.name) return;
-
-    const shelfKeys = new Set(shelf.items.map((i) => i.key));
-    onChange((prev) => {
-      const current = prev.catalogs || [];
-      const hasExisting = current.some((r) =>
-        shelfKeys.has(makeCatalogItemKey(r.addonUrl, r.type, r.id)),
-      );
-
-      if (hasExisting) {
-        return {
-          ...prev,
-          catalogs: current.map((rule) => {
-            if (!shelfKeys.has(makeCatalogItemKey(rule.addonUrl, rule.type, rule.id))) {
-              return rule;
-            }
-            if (shelf.items.length > 1 || rule.mergeGroup) {
-              return { ...rule, mergeGroup: cleanName };
-            }
-            return { ...rule, name: cleanName };
-          }),
-        };
-      }
-
-      // Se a prateleira estava desativada e o usuário renomeou, ativa na Home com o novo nome
-      const additions: CatalogRule[] = [];
-      const shouldUseMergeGroup = shelf.items.length > 1;
-      for (const item of shelf.items) {
-        if (current.length + additions.length >= 60) break;
-        additions.push({
-          addonUrl: item.addonUrl,
-          type: item.type,
-          id: item.id,
-          name: shouldUseMergeGroup ? cleanCatalogDisplayName(item.defaultName) : cleanName,
-          mode: 'home',
-          ...(shouldUseMergeGroup ? { mergeGroup: cleanName } : {}),
-        });
-      }
-      return { ...prev, catalogs: [...current, ...additions] };
-    });
-  };
-
-  const handleSplitSourceFromShelf = (shelf: DisplayShelf, item: DiscoveredCatalogItem) => {
-    onChange((prev) => {
-      const current = prev.catalogs || [];
-      const remainingGroupMembers = current.filter(
-        (r) =>
-          r.type === shelf.type &&
-          r.mergeGroup?.trim().toLowerCase() === shelf.name.trim().toLowerCase() &&
-          makeCatalogItemKey(r.addonUrl, r.type, r.id) !== item.key,
-      );
-
-      return {
-        ...prev,
-        catalogs: current.map((rule) => {
-          const ruleKey = makeCatalogItemKey(rule.addonUrl, rule.type, rule.id);
-          if (ruleKey === item.key) {
-            const next = {
-              ...rule,
-              name: cleanCatalogDisplayName(item.defaultName),
-            };
-            delete next.mergeGroup;
-            return next;
-          }
-          // Se sobrou apenas 1 item no grupo original, desfaz o mergeGroup órfão preservando o nome da prateleira
-          if (
-            remainingGroupMembers.length === 1 &&
-            rule.type === shelf.type &&
-            rule.mergeGroup?.trim().toLowerCase() === shelf.name.trim().toLowerCase()
-          ) {
-            const next = { ...rule, name: shelf.name };
-            delete next.mergeGroup;
-            return next;
-          }
-          return rule;
-        }),
-      };
-    });
-  };
-
-  const handleAssignItemToGroup = (item: DiscoveredCatalogItem, targetGroupName: string) => {
-    const cleanGroup = targetGroupName.trim().slice(0, 60);
-    onChange((prev) => {
-      const current = prev.catalogs || [];
-      const exists = current.some(
-        (r) => makeCatalogItemKey(r.addonUrl, r.type, r.id) === item.key,
-      );
-
-      // Se o alvo já existe como prateleira individual ativa com esse nome, promove ela também para o mesmo mergeGroup
-      let nextList = current.map((rule) => {
-        const ruleKey = makeCatalogItemKey(rule.addonUrl, rule.type, rule.id);
-        if (ruleKey === item.key) {
-          const updated = { ...rule };
-          if (cleanGroup) {
-            updated.mergeGroup = cleanGroup;
-          } else {
-            delete updated.mergeGroup;
-          }
-          return updated;
-        }
-        if (
-          cleanGroup &&
-          rule.type === item.type &&
-          !rule.mergeGroup &&
-          rule.name.trim().toLowerCase() === cleanGroup.toLowerCase()
-        ) {
-          return { ...rule, mergeGroup: cleanGroup };
-        }
-        return rule;
-      });
-
-      if (!exists && nextList.length < 60) {
-        nextList = [
-          ...nextList,
-          {
-            addonUrl: item.addonUrl,
-            type: item.type,
-            id: item.id,
-            name: cleanCatalogDisplayName(item.defaultName),
-            mode: 'home',
-            ...(cleanGroup ? { mergeGroup: cleanGroup } : {}),
-          },
-        ];
-      }
-
-      return { ...prev, catalogs: nextList };
-    });
-  };
-
-  const handleSetCatalogMode = (
-    item: DiscoveredCatalogItem,
-    nextMode: 'disabled' | CatalogDisplayMode,
-  ) => {
-    onChange((prev) => {
-      const current = prev.catalogs || [];
-      const filtered = current.filter(
-        (r) => makeCatalogItemKey(r.addonUrl, r.type, r.id) !== item.key,
-      );
-      if (nextMode === 'disabled') {
-        return { ...prev, catalogs: filtered };
-      }
-      if (filtered.length >= 60) {
-        return prev;
-      }
-      const existing = current.find(
-        (r) => makeCatalogItemKey(r.addonUrl, r.type, r.id) === item.key,
-      );
-      const nextRule: CatalogRule = {
-        addonUrl: item.addonUrl,
-        type: item.type,
-        id: item.id,
-        name: existing?.name || cleanCatalogDisplayName(item.defaultName),
-        mode: nextMode,
-        ...(existing?.mergeGroup ? { mergeGroup: existing.mergeGroup } : {}),
-      };
-      return {
-        ...prev,
-        catalogs: [...filtered, nextRule],
-      };
-    });
-  };
-
-  const handleDisplayNameChange = (item: DiscoveredCatalogItem, rawName: string) => {
-    const cleanName = rawName.slice(0, 60);
-    onChange((prev) => {
-      const current = prev.catalogs || [];
-      return {
-        ...prev,
-        catalogs: current.map((rule) => {
-          if (makeCatalogItemKey(rule.addonUrl, rule.type, rule.id) !== item.key) return rule;
-          return {
-            ...rule,
-            name: cleanName || item.defaultName,
-          };
-        }),
-      };
-    });
-  };
-
-  const handleMergeGroupChange = (item: DiscoveredCatalogItem, rawGroup: string) => {
-    const cleanGroup = rawGroup.slice(0, 60);
-    onChange((prev) => {
-      const current = prev.catalogs || [];
-      return {
-        ...prev,
-        catalogs: current.map((rule) => {
-          if (makeCatalogItemKey(rule.addonUrl, rule.type, rule.id) !== item.key) return rule;
-          const next = { ...rule };
-          if (cleanGroup.trim()) {
-            next.mergeGroup = cleanGroup;
-          } else {
-            delete next.mergeGroup;
-          }
-          return next;
-        }),
-      };
-    });
+  const handleEnableAll = () => {
+    const discoveredInputs: DiscoveredCatalogInput[] = rows.map((row) => ({
+      addonUrl: row.addonUrl,
+      type: row.type,
+      id: row.id,
+      name: row.defaultName,
+      searchRequired: row.searchRequired,
+    }));
+    updateRules(appendDiscoveredCatalogRules(configuredRules, discoveredInputs, MAX_CATALOG_RULES));
   };
 
   const handleDisableAll = () => {
-    setSmartFeedback('');
-    onChange((prev) => ({ ...prev, catalogs: [] }));
+    setSelectedKeys(new Set());
+    updateRules([]);
   };
 
-  const toggleShelfExpand = (shelfId: string) => {
-    setExpandedShelfIds((prev) => ({ ...prev, [shelfId]: !prev[shelfId] }));
+  const toggleSelectRow = (key: string) => {
+    setSelectedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
   };
+
+  const selectedItems = useMemo(
+    () => rows.filter((row) => selectedKeys.has(row.key)),
+    [rows, selectedKeys],
+  );
+
+  const selectedTypes = useMemo(
+    () => Array.from(new Set(selectedItems.map((item) => item.type))),
+    [selectedItems],
+  );
+
+  const canMergeSelected = selectedItems.length >= 2 && selectedTypes.length === 1;
+  const selectedTypeForMerge = selectedTypes.length === 1 ? selectedTypes[0] : null;
+  const existingGroupsForSelectedType = selectedTypeForMerge
+    ? groupNamesByType.get(selectedTypeForMerge.toLowerCase()) || []
+    : [];
+
+  const handleMergeSelected = () => {
+    if (!canMergeSelected) return;
+    const cleanName = mergeNameInput.trim();
+    if (!cleanName) return;
+
+    const inputs: DiscoveredCatalogInput[] = selectedItems.map((item) => ({
+      addonUrl: item.addonUrl,
+      type: item.type,
+      id: item.id,
+      name: item.rule?.name || item.defaultName,
+      searchRequired: item.searchRequired,
+    }));
+
+    updateRules(applyManualMergeGroup(configuredRules, inputs, cleanName, MAX_CATALOG_RULES));
+    setSelectedKeys(new Set());
+    setMergeNameInput('');
+  };
+
+  const handleCommitGroupRename = (group: ManualMergeGroupSummary) => {
+    const trimmed = editingGroupDraft.trim();
+    if (trimmed && trimmed !== group.name) {
+      updateRules(renameManualMergeGroup(configuredRules, group.type, group.name, trimmed));
+    }
+    setEditingGroupKey(null);
+    setEditingGroupDraft('');
+  };
+
+  const handleChangeGroupMode = (group: ManualMergeGroupSummary, nextMode: CatalogDisplayMode) => {
+    const targetType = group.type.toLowerCase();
+    const targetName = group.name.trim().toLowerCase();
+    updateRules(
+      configuredRules.map((rule) =>
+        rule.type.toLowerCase() === targetType &&
+        rule.mergeGroup?.trim().toLowerCase() === targetName
+          ? { ...rule, mode: nextMode }
+          : rule,
+      ),
+    );
+  };
+
+  const handleDissolveGroup = (group: ManualMergeGroupSummary) => {
+    updateRules(dissolveManualMergeGroup(configuredRules, group.type, group.name));
+  };
+
+  const filteredRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return rows.filter((item) => {
+      if (addonFilter !== 'all' && item.addonUrl !== addonFilter) return false;
+      if (statusFilter === 'active' && !item.rule) return false;
+      if (statusFilter === 'merged' && !item.rule?.mergeGroup?.trim()) return false;
+      if (statusFilter === 'inactive' && item.rule) return false;
+
+      if (!q) return true;
+      const displayName = (item.rule?.name || item.defaultName).toLowerCase();
+      const groupName = (item.rule?.mergeGroup || '').toLowerCase();
+      return (
+        displayName.includes(q) ||
+        item.defaultName.toLowerCase().includes(q) ||
+        item.addonName.toLowerCase().includes(q) ||
+        item.type.toLowerCase().includes(q) ||
+        item.id.toLowerCase().includes(q) ||
+        groupName.includes(q)
+      );
+    });
+  }, [addonFilter, rows, searchQuery, statusFilter]);
+
+  const pageSize = config.catalogPageSize ?? DEFAULT_CATALOG_PAGE_SIZE;
+  const anyChecking = addons.some((a) => probeMap[a.url]?.status === 'checking');
 
   return (
     <section
-      id="catalogos"
-      aria-labelledby="catalogs-heading"
-      className="rounded-xl border border-white/[0.08] bg-[#10151F] p-5 sm:p-6"
+      aria-label="Gerenciamento de Catálogos"
+      className="rounded-xl border border-white/[0.08] bg-[#10151F]"
     >
-      {/* Cabeçalho da etapa + Alternador Prateleiras / Lista completa */}
-      <div className="flex flex-col gap-3 border-b border-white/[0.07] pb-4 sm:flex-row sm:items-start sm:justify-between">
-        <div className="min-w-0 flex-1">
-          <h2 id="catalogs-heading" className="text-base font-semibold text-white">
-            Prateleiras e Mesclagem Inteligente
-          </h2>
-          <p className="mt-1 text-xs leading-relaxed text-slate-400">
-            Agrupa catálogos equivalentes por tema, plataforma e conteúdo (mantendo listas distintas separadas, como Top 10 Netflix, Em Alta Netflix e Em Alta). Renomeie, separe ou edite qualquer item livremente.
+      {/* Header Toolbar */}
+      <div className="flex flex-col gap-3 border-b border-white/[0.07] px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <Layers className="h-4 w-4 text-blue-400 shrink-0" aria-hidden="true" />
+            <h2 className="font-display text-base font-semibold tracking-tight text-white">
+              Todos os catálogos
+            </h2>
+          </div>
+          <p className="mt-1 text-xs text-slate-400 tabular-nums">
+            {rows.length} {rows.length === 1 ? 'descoberto' : 'descobertos'} · {activeRowsCount}{' '}
+            {activeRowsCount === 1 ? 'ativo' : 'ativos'} · {shelfCounts.totalShelves}{' '}
+            {shelfCounts.totalShelves === 1 ? 'prateleira final' : 'prateleiras finais'}
+            {manualGroups.length > 0
+              ? ` · ${manualGroups.length} ${manualGroups.length === 1 ? 'mesclagem manual' : 'mesclagens manuais'}`
+              : ''}
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0 self-start">
-          <div
-            role="group"
-            aria-label="Modo de visualização dos catálogos"
-            className="flex items-center rounded-lg border border-white/[0.09] bg-[#0B0F17] p-0.5"
-          >
-            <button
-              type="button"
-              onClick={() => setViewMode('shelves')}
-              className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                viewMode === 'shelves'
-                  ? 'bg-blue-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="inline-flex items-center gap-2 text-xs text-slate-400">
+            <span>Itens/linha</span>
+            <select
+              aria-label="Itens por linha de catálogo"
+              value={pageSize}
+              onChange={(e) =>
+                onChange({
+                  ...config,
+                  catalogPageSize: Number(e.target.value),
+                })
+              }
+              className="rounded-lg border border-white/[0.1] bg-[#0B0F17] px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:border-blue-500 focus:outline-none tabular-nums"
             >
-              <Layers className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>Prateleiras</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('raw')}
-              className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                viewMode === 'raw'
-                  ? 'bg-blue-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <List className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>Lista completa</span>
-            </button>
-          </div>
+              {PAGE_SIZE_OPTIONS.map((size) => (
+                <option key={size} value={size}>
+                  {size}
+                </option>
+              ))}
+            </select>
+          </label>
 
-          {!defaultExpanded && (
+          {inactiveRowsCount > 0 && (
             <button
               type="button"
-              onClick={() => setExpanded((prev) => !prev)}
-              className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-white/[0.1] bg-[#0B0F17] px-2.5 text-xs text-slate-300 hover:text-white cursor-pointer"
-              aria-label={expanded ? 'Recolher catálogos' : 'Expandir catálogos'}
+              onClick={handleEnableAll}
+              className="inline-flex min-h-[34px] items-center rounded-lg border border-blue-500/30 bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-300 transition-colors hover:bg-blue-500/20 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
-              {expanded ? (
-                <ChevronUp className="h-4 w-4" aria-hidden="true" />
-              ) : (
-                <ChevronDown className="h-4 w-4" aria-hidden="true" />
-              )}
+              Ativar todos
             </button>
           )}
-        </div>
-      </div>
 
-      {/* Barra principal de ação inteligente + resumo */}
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={discoveredList.length === 0 || scanning}
-            onClick={() => void handleSmartScanAndMerge()}
-            className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
-          >
-            {scanning ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
-            ) : (
-              <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            )}
-            <span>{scanning ? 'Analisando e mesclando...' : 'Mesclar e Organizar (Raio-X)'}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={discoveredList.length === 0 || scanning}
-            onClick={() => applySmartOrganization(scanReport)}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#161E2E] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-blue-500/40 hover:text-white disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-          >
-            <GitMerge className="h-3.5 w-3.5 text-blue-400 shrink-0" aria-hidden="true" />
-            <span>Auto-mesclar por nome</span>
-          </button>
-
-          {activeRulesCount > 0 && (
+          {activeRowsCount > 0 && (
             <button
               type="button"
               onClick={handleDisableAll}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#0B0F17] px-3 py-2 text-xs font-medium text-slate-400 hover:border-red-500/40 hover:text-red-300 transition-colors whitespace-nowrap cursor-pointer"
+              className="inline-flex min-h-[34px] items-center rounded-lg border border-white/[0.1] bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-white/20 hover:text-white whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
-              <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>Desativar todos</span>
+              Desativar todos
             </button>
           )}
         </div>
-
-        <div className="flex items-center gap-2 shrink-0">
-          <label htmlFor="catalog-page-size" className="text-xs text-slate-400 whitespace-nowrap">
-            Itens/linha:
-          </label>
-          <select
-            id="catalog-page-size"
-            value={pageSize}
-            onChange={(e) => {
-              const val = Number.parseInt(e.target.value, 10);
-              onChange((prev) => ({
-                ...prev,
-                catalogPageSize: val === DEFAULT_CATALOG_PAGE_SIZE ? undefined : val,
-              }));
-            }}
-            className="min-h-[38px] rounded-lg border border-white/[0.1] bg-[#0B0F17] px-2.5 text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
-          >
-            <option value={15}>15 (Ultra rápido)</option>
-            <option value={20}>20 (Padrão)</option>
-            <option value={30}>30 itens</option>
-            <option value={40}>40 itens</option>
-          </select>
-        </div>
       </div>
 
-      {/* Linha de métricas limpa (zero-pill) */}
-      <div className="mt-3.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-400 tabular-nums">
-        <span className="font-medium text-slate-200">
-          {shelves.length} {shelves.length === 1 ? 'prateleira' : 'prateleiras'}
-        </span>
-        <span aria-hidden="true" className="text-slate-600">·</span>
-        <span className={homeShelvesCount > 0 ? 'text-emerald-400 font-medium' : ''}>
-          {homeShelvesCount} na Home
-        </span>
-        <span aria-hidden="true" className="text-slate-600">·</span>
-        <span>{searchOnlyShelvesCount} só busca</span>
-        <span aria-hidden="true" className="text-slate-600">·</span>
-        <span>{mergedShelvesCount} mescladas</span>
-        <span aria-hidden="true" className="text-slate-600">·</span>
-        <span className="font-mono text-slate-500">{discoveredList.length} fontes descobertas</span>
-      </div>
-
-      {scanError && (
-        <p
-          role="alert"
-          className="mt-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs text-red-300"
-        >
-          {scanError}
-        </p>
-      )}
-
-      {(smartFeedback || scanReport) && (
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-3 text-xs tabular-nums">
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-slate-300">
-            <ScanSearch className="h-3.5 w-3.5 text-blue-400 shrink-0" aria-hidden="true" />
-            {smartFeedback && <span className="text-emerald-300 font-medium">{smartFeedback}</span>}
-            {scanReport && (
-              <span className="text-slate-400">
-                Raio-X ({scanReport.durationMs}ms): {scanReport.uniqueCount} únicos · {scanReport.duplicateCount} com alta sobreposição · {scanReport.deadCount} vazios/offline
-              </span>
-            )}
-          </div>
-        </div>
-      )}
-
+      {/* Automatic TV -> M3U Conversion Notice */}
       {discoveredTvCatalogs.length > 0 && (
-        <div className="mt-3.5 flex flex-col gap-2.5 rounded-lg border border-blue-500/25 bg-blue-500/[0.06] px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 text-xs font-medium text-blue-200">
-              <Tv className="h-3.5 w-3.5 text-blue-400 shrink-0" aria-hidden="true" />
-              <span>
+        <div className="flex flex-col gap-2.5 border-b border-white/[0.07] bg-sky-500/[0.06] px-5 py-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <Tv className="mt-0.5 h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
+            <div className="min-w-0">
+              <p className="text-xs font-medium text-sky-200">
                 {discoveredTvCatalogs.length}{' '}
                 {discoveredTvCatalogs.length === 1
-                  ? 'catálogo de TV desativado no Stremio e convertido para M3U'
-                  : 'catálogos de TV desativados no Stremio e convertidos para M3U'}
-              </span>
+                  ? 'catálogo de TV ao vivo desativado no Stremio e convertido em M3U'
+                  : 'catálogos de TV ao vivo desativados no Stremio e convertidos em M3U'}
+              </p>
+              <p className="mt-0.5 text-xs text-slate-400 truncate">
+                {discoveredTvCatalogs
+                  .slice(0, 4)
+                  .map((item) => `${item.addonName}: ${item.catalogName}`)
+                  .join(' · ')}
+                {discoveredTvCatalogs.length > 4
+                  ? ` · +${discoveredTvCatalogs.length - 4}`
+                  : ''}
+              </p>
             </div>
-            <p className="mt-1 truncate text-[11px] text-slate-400">
-              {discoveredTvCatalogs
-                .slice(0, 5)
-                .map((item) => `${item.addonName} (${item.catalogName})`)
-                .join(' · ')}
-              {discoveredTvCatalogs.length > 5
-                ? ` · +${discoveredTvCatalogs.length - 5} mais`
-                : ''}
-            </p>
           </div>
           {onGoToM3u && (
             <button
               type="button"
               onClick={onGoToM3u}
-              className="inline-flex min-h-[36px] items-center justify-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-600/20 px-3 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-600 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex min-h-[32px] shrink-0 items-center gap-1.5 rounded-lg border border-sky-400/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 transition-colors hover:bg-sky-500/20 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
             >
-              <span>Ver lista M3U</span>
+              Ver lista M3U
             </button>
           )}
         </div>
       )}
 
-      {expanded && (
-        <div className="mt-4 space-y-4 border-t border-white/[0.07] pt-4">
-          {discoveredList.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-white/[0.1] bg-[#0B0F17] px-4 py-8 text-center">
-              <p className="text-sm font-medium text-slate-300">
-                {discoveredTvCatalogs.length > 0
-                  ? 'Apenas catálogos de TV foram detectados nos addons atuais'
-                  : 'Nenhum catálogo detectado nos addons atuais'}
-              </p>
-              <p className="mt-1 text-xs text-slate-500 max-w-md mx-auto">
-                {discoveredTvCatalogs.length > 0
-                  ? 'Os catálogos de canais de TV foram desativados automaticamente no Stremio e convertidos para sua lista M3U na etapa Publicar & Testar.'
-                  : 'Adicione addons que expõem catálogos (como MediaFusion, Cinemeta ou catálogos brasileiros) na etapa Fontes para organizar e mesclar automaticamente aqui.'}
-              </p>
+      {/* Active Manual Merge Groups Section */}
+      {manualGroups.length > 0 && (
+        <div className="border-b border-white/[0.07] bg-[#0C1018] px-5 py-3.5">
+          <div className="flex items-center justify-between gap-2 mb-2.5">
+            <div className="flex items-center gap-2">
+              <Merge className="h-3.5 w-3.5 text-blue-400 shrink-0" aria-hidden="true" />
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                Prateleiras Mescladas Manualmente ({manualGroups.length})
+              </h3>
             </div>
-          ) : (
-            <>
-              {/* Abas de filtro + Busca */}
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <div className="flex flex-wrap items-center gap-1">
-                  {(
-                    [
-                      { id: 'all', label: `Todas (${shelves.length})` },
-                      { id: 'active', label: `Ativas (${activeShelvesCount})` },
-                      { id: 'merged', label: `Mescladas (${mergedShelvesCount})` },
-                      { id: 'inactive', label: `Desativadas (${inactiveShelvesCount})` },
-                      ...(deadShelvesCount > 0
-                        ? [{ id: 'dead' as const, label: `Offline (${deadShelvesCount})` }]
-                        : []),
-                    ] as Array<{ id: ShelfFilterTab; label: string }>
-                  ).map((tab) => (
+            <span className="text-xs text-slate-500">
+              Os itens abaixo aparecem juntos em uma única fila no Stremio
+            </span>
+          </div>
+
+          <div className="divide-y divide-white/[0.06] rounded-lg border border-white/[0.07] bg-[#10151F]">
+            {manualGroups.map((group) => {
+              const isEditing = editingGroupKey === group.key;
+              return (
+                <div
+                  key={group.key}
+                  className="flex flex-col gap-2 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="min-w-0 flex-1">
+                    {isEditing ? (
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={editingGroupDraft}
+                          maxLength={60}
+                          onChange={(e) => setEditingGroupDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') handleCommitGroupRename(group);
+                            if (e.key === 'Escape') {
+                              setEditingGroupKey(null);
+                              setEditingGroupDraft('');
+                            }
+                          }}
+                          aria-label={`Novo nome do grupo ${group.name}`}
+                          autoFocus
+                          className="w-full max-w-xs rounded-md border border-blue-500/60 bg-[#0B0F17] px-2.5 py-1 text-xs font-medium text-white focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleCommitGroupRename(group)}
+                          className="rounded-md bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-500 cursor-pointer"
+                        >
+                          Salvar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingGroupKey(null);
+                            setEditingGroupDraft('');
+                          }}
+                          className="rounded-md border border-white/10 px-2 py-1 text-xs text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                        <span className="text-sm font-medium text-white">{group.name}</span>
+                        <span className="text-xs text-slate-400 tabular-nums">
+                          {formatTypeLabel(group.type)} · {group.memberCount}{' '}
+                          {group.memberCount === 1 ? 'catálogo' : 'catálogos'} ·{' '}
+                          {group.addonNames.join(', ')}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {!isEditing && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingGroupKey(group.key);
+                          setEditingGroupDraft(group.name);
+                        }}
+                        className="rounded-md border border-white/[0.09] bg-[#0B0F17] px-2.5 py-1 text-xs text-slate-300 hover:border-white/20 hover:text-white cursor-pointer"
+                      >
+                        Renomear
+                      </button>
+                    )}
+
+                    <select
+                      aria-label={`Modo de exibição do grupo ${group.name}`}
+                      value={group.mode}
+                      onChange={(e) =>
+                        handleChangeGroupMode(group, e.target.value as CatalogDisplayMode)
+                      }
+                      className="rounded-md border border-white/[0.09] bg-[#0B0F17] px-2 py-1 text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
+                    >
+                      <option value="home">Na Home</option>
+                      <option value="search_only">Apenas Busca</option>
+                    </select>
+
                     <button
-                      key={tab.id}
                       type="button"
-                      onClick={() => setFilterTab(tab.id)}
-                      className={`min-h-[34px] px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                        filterTab === tab.id
-                          ? 'bg-blue-600/20 text-blue-300 border border-blue-500/40'
-                          : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                      onClick={() => handleDissolveGroup(group)}
+                      className="inline-flex items-center gap-1 rounded-md border border-white/[0.09] bg-[#0B0F17] px-2.5 py-1 text-xs text-slate-400 transition-colors hover:border-rose-500/40 hover:text-rose-300 cursor-pointer"
+                    >
+                      <Unlink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      <span>Desfazer</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Filter & Search Bar */}
+      <div className="flex flex-col gap-3 border-b border-white/[0.07] px-5 py-3.5 md:flex-row md:items-center md:justify-between">
+        <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Filtrar catálogos">
+          {(
+            [
+              { id: 'all', label: 'Todos', count: rows.length },
+              { id: 'active', label: 'Ativos', count: activeRowsCount },
+              { id: 'merged', label: 'Mesclados', count: mergedRowsCount },
+              { id: 'inactive', label: 'Desativados', count: inactiveRowsCount },
+            ] as Array<{ id: StatusFilter; label: string; count: number }>
+          ).map((tab) => {
+            const active = statusFilter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setStatusFilter(tab.id)}
+                className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                  active
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-[#0B0F17] text-slate-400 hover:text-slate-200 border border-white/[0.07]'
+                }`}
+              >
+                {tab.label} ({tab.count})
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          {addons.length > 1 && (
+            <select
+              aria-label="Filtrar por addon"
+              value={addonFilter}
+              onChange={(e) => setAddonFilter(e.target.value)}
+              className="rounded-lg border border-white/[0.1] bg-[#0B0F17] px-3 py-1.5 text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
+            >
+              <option value="all">Todos os addons ({addons.length})</option>
+              {addons.map((addon) => (
+                <option key={addon.url} value={addon.url}>
+                  {addon.name}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <div className="relative">
+            <Search
+              className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Buscar catálogo ou addon..."
+              aria-label="Buscar catálogo ou addon"
+              className="w-full sm:w-56 rounded-lg border border-white/[0.1] bg-[#0B0F17] py-1.5 pl-8 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Contextual Manual Merge Action Bar (when checkboxes are selected) */}
+      {selectedItems.length > 0 && (
+        <div className="flex flex-col gap-3 border-b border-blue-500/20 bg-blue-500/[0.07] px-5 py-3 md:flex-row md:items-center md:justify-between">
+          <div className="flex items-center gap-2.5 text-xs text-blue-100">
+            <Merge className="h-4 w-4 text-blue-400 shrink-0" aria-hidden="true" />
+            <span className="font-medium tabular-nums">
+              {selectedItems.length}{' '}
+              {selectedItems.length === 1 ? 'catálogo selecionado' : 'catálogos selecionados'}
+              {selectedTypeForMerge ? ` · ${formatTypeLabel(selectedTypeForMerge)}` : ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedKeys(new Set());
+                setMergeNameInput('');
+              }}
+              className="inline-flex items-center gap-1 text-slate-400 hover:text-white cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Limpar</span>
+            </button>
+          </div>
+
+          {canMergeSelected ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleMergeSelected();
+              }}
+              className="flex flex-wrap items-center gap-2"
+            >
+              <input
+                type="text"
+                list="manual-merge-groups-list"
+                value={mergeNameInput}
+                maxLength={60}
+                onChange={(e) => setMergeNameInput(e.target.value)}
+                placeholder="Nome da prateleira mesclada (ex: Populares BR)"
+                aria-label="Nome da prateleira mesclada"
+                className="w-full sm:w-72 rounded-lg border border-blue-400/35 bg-[#0B0F17] px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-blue-400 focus:outline-none"
+              />
+              {existingGroupsForSelectedType.length > 0 && (
+                <datalist id="manual-merge-groups-list">
+                  {existingGroupsForSelectedType.map((name) => (
+                    <option key={name} value={name} />
+                  ))}
+                </datalist>
+              )}
+              <button
+                type="submit"
+                disabled={!mergeNameInput.trim()}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap cursor-pointer"
+              >
+                <Merge className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Mesclar selecionados</span>
+              </button>
+            </form>
+          ) : (
+            <p className="text-xs text-slate-300">
+              {selectedTypes.length > 1
+                ? 'Selecione catálogos do mesmo tipo (ex: apenas Filmes ou apenas Séries) para mesclar.'
+                : 'Marque mais 1 ou mais catálogos do mesmo tipo para criar uma mesclagem manual.'}
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* Limit Notice */}
+      {configuredRules.length >= MAX_CATALOG_RULES && (
+        <div className="border-b border-amber-500/20 bg-amber-500/[0.06] px-5 py-2.5 text-xs text-amber-200 tabular-nums">
+          Limite máximo de {MAX_CATALOG_RULES} catálogos ativos atingido. Desative algum catálogo se quiser ativar outro.
+        </div>
+      )}
+
+      {/* Direct Catalog Rows */}
+      {addons.length === 0 ? (
+        <div className="px-5 py-12 text-center">
+          <p className="text-sm font-medium text-slate-300">
+            Nenhum addon conectado ainda.
+          </p>
+          <p className="mt-1 text-xs text-slate-500">
+            Adicione seus addons na Etapa 01 para listar todos os catálogos disponíveis aqui.
+          </p>
+        </div>
+      ) : rows.length === 0 ? (
+        <div className="px-5 py-12 text-center">
+          <p className="text-sm font-medium text-slate-300">
+            {anyChecking
+              ? 'Carregando catálogos dos addons conectados...'
+              : 'Nenhum catálogo VOD encontrado nos addons conectados.'}
+          </p>
+          <p className="mt-1 text-xs text-slate-500">
+            {discoveredTvCatalogs.length > 0
+              ? 'Os catálogos de TV ao vivo foram encaminhados automaticamente para a lista M3U.'
+              : 'Addons que fornecem apenas streams continuam funcionando normalmente na busca de fontes.'}
+          </p>
+        </div>
+      ) : filteredRows.length === 0 ? (
+        <div className="px-5 py-10 text-center">
+          <p className="text-sm text-slate-400">
+            Nenhum catálogo corresponde aos filtros atuais.
+          </p>
+        </div>
+      ) : (
+        <div className="divide-y divide-white/[0.06]">
+          {filteredRows.map((item) => {
+            const isSelected = selectedKeys.has(item.key);
+            const isActive = Boolean(item.rule);
+            const currentMode: CatalogDisplayMode | 'off' = item.rule ? item.rule.mode : 'off';
+            const displayName = item.rule ? item.rule.name : item.defaultName;
+            const currentMergeGroup = item.rule?.mergeGroup?.trim() || '';
+            const sameTypeGroups = groupNamesByType.get(item.type.toLowerCase()) || [];
+
+            return (
+              <div
+                key={item.key}
+                className={`flex flex-col gap-3 px-5 py-3.5 transition-colors sm:flex-row sm:items-center sm:justify-between ${
+                  isSelected
+                    ? 'bg-blue-500/[0.06]'
+                    : isActive
+                      ? 'hover:bg-white/[0.02]'
+                      : 'opacity-65 hover:opacity-95'
+                }`}
+              >
+                {/* Left: Checkbox + Editable Name + Clean Metadata */}
+                <div className="flex min-w-0 flex-1 items-start gap-3">
+                  <button
+                    type="button"
+                    role="checkbox"
+                    aria-checked={isSelected}
+                    aria-label={`Selecionar ${displayName} para mesclagem manual`}
+                    onClick={() => toggleSelectRow(item.key)}
+                    className="mt-1 shrink-0 text-slate-400 hover:text-blue-400 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded"
+                  >
+                    {isSelected ? (
+                      <CheckSquare className="h-4 w-4 text-blue-400" aria-hidden="true" />
+                    ) : (
+                      <Square className="h-4 w-4" aria-hidden="true" />
+                    )}
+                  </button>
+
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={displayName}
+                        maxLength={60}
+                        onChange={(e) => handleRenameRow(item, e.target.value)}
+                        aria-label={`Nome do catálogo ${item.defaultName}`}
+                        placeholder={item.defaultName}
+                        className="w-full sm:max-w-sm rounded-md border border-transparent bg-transparent px-1.5 py-0.5 -ml-1.5 text-sm font-medium text-white transition-colors hover:border-white/[0.12] hover:bg-[#0B0F17] focus:border-blue-500 focus:bg-[#0B0F17] focus:outline-none"
+                      />
+                    </div>
+                    <p className="mt-0.5 text-xs text-slate-400 truncate">
+                      {item.addonName} · {formatTypeLabel(item.type)} ·{' '}
+                      <span className="font-mono text-slate-500">{item.id}</span>
+                      {item.searchRequired ? ' · Apenas busca' : ''}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Right: Manual Merge Controls + 3-State Mode Control */}
+                <div className="flex flex-wrap items-center gap-2 sm:justify-end shrink-0">
+                  {currentMergeGroup ? (
+                    <div className="inline-flex items-center gap-1.5 rounded-md border border-blue-500/30 bg-blue-500/10 px-2.5 py-1 text-xs text-blue-200">
+                      <Merge className="h-3 w-3 shrink-0 text-blue-400" aria-hidden="true" />
+                      <span className="max-w-[140px] truncate" title={currentMergeGroup}>
+                        {currentMergeGroup}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleAssignRowGroup(item, '')}
+                        title="Remover da mesclagem"
+                        aria-label={`Remover ${displayName} do grupo ${currentMergeGroup}`}
+                        className="ml-0.5 text-blue-300/80 hover:text-white cursor-pointer"
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    </div>
+                  ) : sameTypeGroups.length > 0 ? (
+                    <select
+                      aria-label={`Adicionar ${displayName} a um grupo mesclado`}
+                      value=""
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          handleAssignRowGroup(item, e.target.value);
+                        }
+                      }}
+                      className="rounded-md border border-white/[0.09] bg-[#0B0F17] px-2 py-1 text-xs text-slate-400 hover:text-slate-200 focus:border-blue-500 focus:outline-none"
+                    >
+                      <option value="">+ Mesclar em...</option>
+                      {sameTypeGroups.map((groupName) => (
+                        <option key={groupName} value={groupName}>
+                          {groupName}
+                        </option>
+                      ))}
+                    </select>
+                  ) : null}
+
+                  <div
+                    role="group"
+                    aria-label={`Exibição de ${displayName}`}
+                    className="inline-flex rounded-lg border border-white/[0.09] bg-[#0B0F17] p-0.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleSetRowMode(item, 'home')}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        currentMode === 'home'
+                          ? 'bg-blue-600 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      {tab.label}
+                      Home
                     </button>
-                  ))}
+                    <button
+                      type="button"
+                      onClick={() => handleSetRowMode(item, 'search_only')}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        currentMode === 'search_only'
+                          ? 'bg-slate-700 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Busca
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSetRowMode(item, 'off')}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        currentMode === 'off'
+                          ? 'bg-white/[0.1] text-slate-200'
+                          : 'text-slate-500 hover:text-slate-300'
+                      }`}
+                    >
+                      Off
+                    </button>
+                  </div>
                 </div>
-
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Filtrar prateleira, plataforma ou addon..."
-                  aria-label="Filtrar catálogos"
-                  className="min-h-[38px] w-full sm:w-64 rounded-lg border border-white/[0.1] bg-[#0B0F17] px-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-                />
               </div>
-
-              {/* MODO 1: PRATELEIRAS INTELIGENTES (Simplificado + Edição Manual Completa) */}
-              {viewMode === 'shelves' ? (
-                <div className="max-h-[480px] overflow-y-auto divide-y divide-white/[0.06] rounded-lg border border-white/[0.08] bg-[#0B0F17]">
-                  {filteredShelves.length === 0 ? (
-                    <p className="px-4 py-8 text-center text-xs text-slate-500">
-                      Nenhuma prateleira corresponde ao filtro selecionado.
-                    </p>
-                  ) : (
-                    filteredShelves.map((shelf) => {
-                      const typeLabel = TYPE_LABEL_MAP[shelf.type] || shelf.type;
-                      const isExpanded = Boolean(expandedShelfIds[shelf.id]);
-                      const isRenaming = renamingShelfId === shelf.id;
-                      const sameTypeGroups = (existingGroupsByType.get(shelf.type) || []).filter(
-                        (g) => g.toLowerCase() !== shelf.name.toLowerCase(),
-                      );
-
-                      // Amostra de títulos do primeiro item escaneado
-                      const firstScanWithTitles = shelf.items
-                        .map((i) => scanByKey.get(i.key))
-                        .find((s) => s && s.sampleTitles.length > 0);
-
-                      return (
-                        <div key={shelf.id} className="p-3.5 sm:p-4">
-                          <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-                            {/* Nome editável + Metadados */}
-                            <div className="min-w-0 flex-1">
-                              {isRenaming ? (
-                                <form
-                                  onSubmit={(e) => {
-                                    e.preventDefault();
-                                    handleCommitShelfRename(shelf);
-                                  }}
-                                  className="flex items-center gap-1.5"
-                                >
-                                  <input
-                                    type="text"
-                                    value={renameDraft}
-                                    onChange={(e) => setRenameDraft(e.target.value)}
-                                    maxLength={60}
-                                    autoFocus
-                                    aria-label={`Renomear prateleira ${shelf.name}`}
-                                    className="min-w-0 flex-1 max-w-xs min-h-[34px] rounded-md border border-blue-500/60 bg-[#10151F] px-2.5 text-sm font-medium text-white focus:outline-none"
-                                  />
-                                  <button
-                                    type="submit"
-                                    aria-label="Salvar nome da prateleira"
-                                    className="flex h-8 w-8 items-center justify-center rounded-md bg-blue-600 text-white hover:bg-blue-500 cursor-pointer"
-                                  >
-                                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setRenamingShelfId(null)}
-                                    aria-label="Cancelar renomeação"
-                                    className="flex h-8 w-8 items-center justify-center rounded-md border border-white/[0.1] text-slate-400 hover:text-white cursor-pointer"
-                                  >
-                                    <X className="h-3.5 w-3.5" aria-hidden="true" />
-                                  </button>
-                                </form>
-                              ) : (
-                                <div className="flex items-center gap-2">
-                                  <span
-                                    className={`truncate text-sm font-semibold ${
-                                      shelf.isDead
-                                        ? 'text-slate-500 line-through'
-                                        : shelf.isActive
-                                          ? 'text-white'
-                                          : 'text-slate-300'
-                                    }`}
-                                  >
-                                    {shelf.name}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setRenamingShelfId(shelf.id);
-                                      setRenameDraft(shelf.name);
-                                    }}
-                                    aria-label={`Renomear ${shelf.name}`}
-                                    title="Renomear prateleira"
-                                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-500 hover:bg-white/[0.06] hover:text-slate-200 transition-colors cursor-pointer"
-                                  >
-                                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                                  </button>
-                                </div>
-                              )}
-
-                              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400 tabular-nums">
-                                <span>{typeLabel}</span>
-                                <span aria-hidden="true" className="text-slate-600">·</span>
-                                {shelf.items.length > 1 ? (
-                                  <span className="inline-flex items-center gap-1 text-blue-300 font-medium">
-                                    <GitMerge className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                    <span>{shelf.items.length} fontes mescladas</span>
-                                  </span>
-                                ) : (
-                                  <span>{shelf.items[0].addonName}</span>
-                                )}
-                                {shelf.platformLabel && (
-                                  <>
-                                    <span aria-hidden="true" className="text-slate-600">·</span>
-                                    <span className="text-slate-300">{shelf.platformLabel}</span>
-                                  </>
-                                )}
-                                {shelf.mergeReason && (
-                                  <>
-                                    <span aria-hidden="true" className="text-slate-600">·</span>
-                                    <span className="text-emerald-400/90">{shelf.mergeReason}</span>
-                                  </>
-                                )}
-                                {shelf.isDead && (
-                                  <>
-                                    <span aria-hidden="true" className="text-slate-600">·</span>
-                                    <span className="text-red-400">Vazio ou offline no Raio-X</span>
-                                  </>
-                                )}
-                              </div>
-
-                              {firstScanWithTitles && (
-                                <p className="mt-1 truncate text-[11px] text-slate-500">
-                                  Ex: {firstScanWithTitles.sampleTitles.join(', ')}
-                                </p>
-                              )}
-                            </div>
-
-                            {/* Controle rápido 3 estados + Expandir fontes */}
-                            <div className="flex flex-wrap items-center gap-2 shrink-0">
-                              <div
-                                role="group"
-                                aria-label={`Onde exibir ${shelf.name}`}
-                                className="flex items-center rounded-lg border border-white/[0.08] bg-[#10151F] p-0.5"
-                              >
-                                {(
-                                  [
-                                    { value: 'home', label: 'Na Home' },
-                                    { value: 'search_only', label: 'Só Busca' },
-                                    { value: 'disabled', label: 'Desligado' },
-                                  ] as const
-                                ).map((opt) => {
-                                  const selected = shelf.mode === opt.value;
-                                  return (
-                                    <button
-                                      key={opt.value}
-                                      type="button"
-                                      onClick={() => handleSetShelfMode(shelf, opt.value)}
-                                      className={`min-h-[32px] rounded-md px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                                        selected
-                                          ? opt.value === 'home'
-                                            ? 'bg-emerald-500/20 text-emerald-300'
-                                            : opt.value === 'search_only'
-                                              ? 'bg-blue-500/20 text-blue-300'
-                                              : 'bg-white/[0.08] text-slate-200'
-                                          : 'text-slate-500 hover:text-slate-300'
-                                      }`}
-                                    >
-                                      {opt.label}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-
-                              <button
-                                type="button"
-                                onClick={() => toggleShelfExpand(shelf.id)}
-                                aria-expanded={isExpanded}
-                                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-white/[0.08] bg-[#10151F] px-2.5 text-[11px] font-medium text-slate-300 hover:border-white/20 hover:text-white transition-colors whitespace-nowrap cursor-pointer"
-                              >
-                                <span>
-                                  {shelf.items.length > 1
-                                    ? `Fontes (${shelf.items.length})`
-                                    : 'Editar'}
-                                </span>
-                                {isExpanded ? (
-                                  <ChevronUp className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
-                                ) : (
-                                  <ChevronDown className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
-                                )}
-                              </button>
-                            </div>
-                          </div>
-
-                          {/* Gaveta expandida: Autonomia total por fonte (Separar, Mover/Mesclar grupo, Modo individual) */}
-                          {isExpanded && (
-                            <div className="mt-3.5 border-t border-white/[0.06] pt-3 space-y-2.5">
-                              {shelf.items.map((item) => {
-                                const scan = scanByKey.get(item.key);
-                                const customDraft = customGroupDrafts[item.key] ?? '';
-
-                                return (
-                                  <div
-                                    key={item.key}
-                                    className="flex flex-col gap-2 py-2 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between border-b border-white/[0.04] last:border-b-0"
-                                  >
-                                    <div className="min-w-0 flex-1">
-                                      <p className="text-xs font-medium text-slate-200 truncate">
-                                        {item.defaultName}
-                                      </p>
-                                      <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums truncate">
-                                        <span>{item.addonName}</span>
-                                        <span className="mx-1.5">·</span>
-                                        <span className="font-mono">{item.id}</span>
-                                        {scan && (
-                                          <>
-                                            <span className="mx-1.5">·</span>
-                                            <span className="font-mono">{scan.latencyMs}ms</span>
-                                            <span className="mx-1.5">·</span>
-                                            <span>{scan.itemCount} itens</span>
-                                          </>
-                                        )}
-                                      </p>
-                                    </div>
-
-                                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                                      {/* Mover / Mesclar com outra prateleira do mesmo tipo */}
-                                      {sameTypeGroups.length > 0 && (
-                                        <select
-                                          aria-label={`Mover ${item.defaultName} para outra prateleira`}
-                                          value=""
-                                          onChange={(e) => {
-                                            if (e.target.value) {
-                                              handleAssignItemToGroup(item, e.target.value);
-                                            }
-                                          }}
-                                          className="min-h-[32px] max-w-[175px] rounded-md border border-white/[0.1] bg-[#10151F] px-2 text-[11px] text-slate-300 focus:border-blue-500 focus:outline-none"
-                                        >
-                                          <option value="">Mesclar com...</option>
-                                          {sameTypeGroups.map((groupName) => (
-                                            <option key={groupName} value={groupName}>
-                                              {groupName}
-                                            </option>
-                                          ))}
-                                        </select>
-                                      )}
-
-                                      {/* Criar/digitar grupo manual */}
-                                      <form
-                                        onSubmit={(e) => {
-                                          e.preventDefault();
-                                          if (customDraft.trim()) {
-                                            handleAssignItemToGroup(item, customDraft);
-                                            setCustomGroupDrafts((prev) => ({
-                                              ...prev,
-                                              [item.key]: '',
-                                            }));
-                                          }
-                                        }}
-                                        className="flex items-center gap-1"
-                                      >
-                                        <input
-                                          type="text"
-                                          value={customDraft}
-                                          onChange={(e) =>
-                                            setCustomGroupDrafts((prev) => ({
-                                              ...prev,
-                                              [item.key]: e.target.value,
-                                            }))
-                                          }
-                                          placeholder="Novo grupo..."
-                                          aria-label={`Novo grupo manual para ${item.defaultName}`}
-                                          className="min-h-[32px] w-28 rounded-md border border-white/[0.1] bg-[#10151F] px-2 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-                                        />
-                                        {customDraft.trim() && (
-                                          <button
-                                            type="submit"
-                                            className="min-h-[32px] rounded-md bg-blue-600 px-2 text-[11px] font-medium text-white hover:bg-blue-500 cursor-pointer"
-                                          >
-                                            OK
-                                          </button>
-                                        )}
-                                      </form>
-
-                                      {/* Separar da mesclagem (quando há 2+ fontes no grupo ativo) */}
-                                      {shelf.isActive && shelf.items.length > 1 && (
-                                        <button
-                                          type="button"
-                                          onClick={() => handleSplitSourceFromShelf(shelf, item)}
-                                          title="Separar em prateleira própria"
-                                          className="inline-flex min-h-[32px] items-center gap-1 rounded-md border border-white/[0.1] bg-[#10151F] px-2 text-[11px] text-slate-300 hover:border-amber-500/40 hover:text-amber-200 transition-colors whitespace-nowrap cursor-pointer"
-                                        >
-                                          <Unlink2 className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                          <span>Separar</span>
-                                        </button>
-                                      )}
-                                    </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              ) : (
-                /* MODO 2: LISTA COMPLETA (Controle granular por catálogo upstream) */
-                <div className="max-h-[480px] overflow-y-auto divide-y divide-white/[0.06] rounded-lg border border-white/[0.08] bg-[#0B0F17]">
-                  {filteredRawItems.length === 0 ? (
-                    <p className="px-4 py-8 text-center text-xs text-slate-500">
-                      Nenhum catálogo corresponde ao filtro selecionado.
-                    </p>
-                  ) : (
-                    filteredRawItems.map((item) => {
-                      const scan = scanByKey.get(item.key);
-                      const modeValue: 'disabled' | CatalogDisplayMode = item.rule
-                        ? item.rule.mode
-                        : 'disabled';
-                      const typeLabel = TYPE_LABEL_MAP[item.type] || item.type;
-
-                      return (
-                        <div key={item.key} className="p-3.5 space-y-2">
-                          <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                                {item.rule ? (
-                                  <input
-                                    type="text"
-                                    value={item.rule.name}
-                                    onChange={(e) => handleDisplayNameChange(item, e.target.value)}
-                                    aria-label={`Nome exibido para ${item.defaultName}`}
-                                    className="min-w-0 max-w-[260px] rounded border border-white/[0.1] bg-[#10151F] px-2 py-0.5 text-sm font-medium text-white focus:border-blue-500 focus:outline-none"
-                                  />
-                                ) : (
-                                  <span className="text-sm font-medium text-slate-200 truncate">
-                                    {item.defaultName}
-                                  </span>
-                                )}
-                                <span className="text-[11px] text-slate-500">
-                                  {typeLabel} · {item.addonName}
-                                  {item.platformLabel ? ` · ${item.platformLabel}` : ''}
-                                </span>
-                              </div>
-
-                              {scan && (
-                                <p className="mt-1 text-[11px] tabular-nums text-slate-400">
-                                  <span className="font-mono">{scan.latencyMs}ms</span>
-                                  <span className="mx-1.5 text-slate-600">·</span>
-                                  <span>{scan.itemCount} itens</span>
-                                  <span className="mx-1.5 text-slate-600">·</span>
-                                  {scan.recommendedAction === 'dead' ? (
-                                    <span className="text-red-400">
-                                      {scan.error ? `Falha (${scan.error})` : 'Catálogo vazio'}
-                                    </span>
-                                  ) : scan.duplicateOf ? (
-                                    <span className="text-amber-300">
-                                      {scan.duplicateOf.overlapPct}% igual a &ldquo;{scan.duplicateOf.name}&rdquo;
-                                    </span>
-                                  ) : (
-                                    <span className="text-emerald-400">
-                                      +{scan.exclusiveCount} exclusivos
-                                    </span>
-                                  )}
-                                </p>
-                              )}
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-2 shrink-0">
-                              <select
-                                aria-label={`Modo de exibição de ${item.defaultName}`}
-                                value={modeValue}
-                                onChange={(e) =>
-                                  handleSetCatalogMode(
-                                    item,
-                                    e.target.value as 'disabled' | CatalogDisplayMode,
-                                  )
-                                }
-                                className={`min-h-[34px] rounded-md border px-2.5 text-xs font-medium focus:border-blue-500 focus:outline-none ${
-                                  modeValue === 'home'
-                                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
-                                    : modeValue === 'search_only'
-                                      ? 'border-blue-500/40 bg-blue-500/10 text-blue-200'
-                                      : 'border-white/[0.1] bg-[#10151F] text-slate-400'
-                                }`}
-                              >
-                                <option value="disabled">Desativado</option>
-                                <option value="home">Na Home</option>
-                                <option value="search_only">Apenas Busca</option>
-                              </select>
-
-                              {item.rule && (
-                                <input
-                                  type="text"
-                                  value={item.rule.mergeGroup || ''}
-                                  onChange={(e) => handleMergeGroupChange(item, e.target.value)}
-                                  placeholder="Grupo de mesclagem..."
-                                  aria-label={`Grupo de mesclagem de ${item.defaultName}`}
-                                  className="min-h-[34px] w-36 rounded-md border border-white/[0.1] bg-[#10151F] px-2.5 text-xs text-slate-200 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-                                />
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
-                <span>
-                  Clique no lápis para renomear qualquer prateleira ou em &ldquo;Fontes / Editar&rdquo; para separar e mesclar manualmente.
-                </span>
-                <span className="font-mono tabular-nums">{activeRulesCount}/60 fontes ativas</span>
-              </div>
-            </>
-          )}
+            );
+          })}
         </div>
       )}
     </section>

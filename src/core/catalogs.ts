@@ -1,4 +1,3 @@
-import axios from 'axios';
 import {
   DEFAULT_CATALOG_PAGE_SIZE,
   getAddonCatalogEndpoint,
@@ -13,39 +12,24 @@ import {
   globalAddonCircuitBreaker,
 } from './streamCache.ts';
 import {
-  analyzeCatalogSemantics,
-  buildSmartCatalogPlan,
+  appendDiscoveredCatalogRules,
+  applyManualMergeGroup,
   cleanCatalogDisplayName,
+  dissolveManualMergeGroup,
   makeCatalogItemKey,
-  materializeSmartPlanToRules,
-  normalizeCatalogClusterKey,
-  stripAccents,
-  type CatalogDuplicateMatch,
-  type CatalogOverlapPair,
-  type CatalogRecommendedAction,
-  type CatalogScanItemResult,
-  type CatalogScanReport,
-  type CatalogSemanticProfile,
-  type SmartCatalogInput,
-  type SmartCatalogShelfProposal,
+  renameManualMergeGroup,
+  type DiscoveredCatalogInput,
 } from './catalogShared.ts';
 import { isTvCatalogRule } from './tvM3uShared.ts';
 
 export {
-  analyzeCatalogSemantics,
-  buildSmartCatalogPlan,
+  appendDiscoveredCatalogRules,
+  applyManualMergeGroup,
   cleanCatalogDisplayName,
+  dissolveManualMergeGroup,
   makeCatalogItemKey,
-  materializeSmartPlanToRules,
-  normalizeCatalogClusterKey,
-  type CatalogDuplicateMatch,
-  type CatalogOverlapPair,
-  type CatalogRecommendedAction,
-  type CatalogScanItemResult,
-  type CatalogScanReport,
-  type CatalogSemanticProfile,
-  type SmartCatalogInput,
-  type SmartCatalogShelfProposal,
+  renameManualMergeGroup,
+  type DiscoveredCatalogInput,
 };
 
 export interface StremioCatalogExtra {
@@ -82,32 +66,10 @@ export interface CatalogMetaItem {
   description?: string;
 }
 
-export interface CatalogScanTarget {
-  addonUrl: string;
-  addonName?: string;
-  type: string;
-  id: string;
-  name: string;
-}
-
-export interface RawCatalogSample {
-  addonUrl: string;
-  addonName?: string;
-  type: string;
-  id: string;
-  name: string;
-  ok: boolean;
-  latencyMs: number;
-  error?: string;
-  metas: CatalogMetaItem[];
-}
-
 export const CATALOG_FRESH_TTL_MS = 15 * 60 * 1000;
 export const CATALOG_STALE_TTL_MS = 6 * 60 * 60 * 1000;
 export const CATALOG_MAX_ITEMS_DEFAULT = DEFAULT_CATALOG_PAGE_SIZE;
 const CATALOG_FETCH_TIMEOUT_MS = 3800;
-const SCAN_CONCURRENCY = 6;
-const OVERLAP_DUPLICATE_THRESHOLD = 0.7;
 
 function buildStremioExtra(mode: CatalogDisplayMode): StremioCatalogExtra[] {
   if (mode === 'search_only') {
@@ -270,186 +232,6 @@ export function parseCatalogMetasPayload(data: unknown): CatalogMetaItem[] {
   return result;
 }
 
-interface ItemFingerprint {
-  idKey?: string;
-  titleYearKey?: string;
-}
-
-function buildItemFingerprint(meta: CatalogMetaItem): ItemFingerprint {
-  const lowerId = meta.id.toLowerCase();
-  let idKey: string | undefined;
-  const imdbMatch = lowerId.match(/^(tt\d{5,10})/);
-  if (imdbMatch) {
-    idKey = imdbMatch[1];
-  } else if (/^(tmdb|kitsu|mal):\d+/i.test(lowerId)) {
-    idKey = lowerId;
-  } else if (lowerId) {
-    idKey = lowerId;
-  }
-
-  const cleanTitle = stripAccents(meta.name)
-    .toLowerCase()
-    .replace(/\b(19|20)\d{2}\b/g, ' ')
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim();
-  const yearMatch = (meta.releaseInfo || meta.name).match(/\b(19\d{2}|20\d{2})\b/);
-  const year = yearMatch ? yearMatch[1] : '';
-  const titleYearKey = cleanTitle ? (year ? `${cleanTitle}:${year}` : cleanTitle) : undefined;
-
-  return { idKey, titleYearKey };
-}
-
-interface IndexedCatalogSample {
-  sample: RawCatalogSample;
-  fingerprints: ItemFingerprint[];
-  idKeys: Set<string>;
-  titleYearKeys: Set<string>;
-}
-
-function countIntersection(a: IndexedCatalogSample, b: IndexedCatalogSample): number {
-  let matches = 0;
-  for (const fp of a.fingerprints) {
-    if (fp.idKey && b.idKeys.has(fp.idKey)) {
-      matches += 1;
-      continue;
-    }
-    if (fp.titleYearKey && b.titleYearKeys.has(fp.titleYearKey)) {
-      matches += 1;
-    }
-  }
-  return matches;
-}
-
-export function analyzeCatalogOverlap(
-  samples: RawCatalogSample[],
-  startedAt = Date.now(),
-): CatalogScanReport {
-  const indexed: IndexedCatalogSample[] = samples.map((sample) => {
-    const fingerprints = sample.metas.map(buildItemFingerprint);
-    const idKeys = new Set<string>();
-    const titleYearKeys = new Set<string>();
-    for (const fp of fingerprints) {
-      if (fp.idKey) idKeys.add(fp.idKey);
-      if (fp.titleYearKey) titleYearKeys.add(fp.titleYearKey);
-    }
-    return { sample, fingerprints, idKeys, titleYearKeys };
-  });
-
-  const duplicateMatches = new Array<CatalogDuplicateMatch | undefined>(indexed.length);
-  const maxOverlapCounts = new Array<number>(indexed.length).fill(0);
-  const overlapPairs: CatalogOverlapPair[] = [];
-
-  for (let i = 0; i < indexed.length; i += 1) {
-    const itemA = indexed[i];
-    if (!itemA.sample.ok || itemA.sample.metas.length === 0) continue;
-
-    for (let j = i + 1; j < indexed.length; j += 1) {
-      const itemB = indexed[j];
-      if (!itemB.sample.ok || itemB.sample.metas.length === 0) continue;
-      if (itemA.sample.type !== itemB.sample.type) continue;
-
-      const intersection = countIntersection(itemA, itemB);
-      if (intersection === 0) continue;
-
-      maxOverlapCounts[i] = Math.max(maxOverlapCounts[i], intersection);
-      maxOverlapCounts[j] = Math.max(maxOverlapCounts[j], intersection);
-
-      const minSize = Math.min(itemA.sample.metas.length, itemB.sample.metas.length);
-      const overlapRatio = minSize > 0 ? intersection / minSize : 0;
-      const overlapPct = Math.round(overlapRatio * 100);
-
-      if (overlapPct >= 45) {
-        overlapPairs.push({
-          keyA: makeCatalogItemKey(itemA.sample.addonUrl, itemA.sample.type, itemA.sample.id),
-          keyB: makeCatalogItemKey(itemB.sample.addonUrl, itemB.sample.type, itemB.sample.id),
-          overlapPct,
-        });
-      }
-
-      if (overlapRatio >= OVERLAP_DUPLICATE_THRESHOLD) {
-        // Mantém o catálogo com mais itens; em empate, o mais rápido
-        const aWins =
-          itemA.sample.metas.length !== itemB.sample.metas.length
-            ? itemA.sample.metas.length > itemB.sample.metas.length
-            : itemA.sample.latencyMs <= itemB.sample.latencyMs;
-
-        const loserIdx = aWins ? j : i;
-        const winner = aWins ? itemA.sample : itemB.sample;
-
-        const prev = duplicateMatches[loserIdx];
-        if (!prev || overlapPct > prev.overlapPct) {
-          duplicateMatches[loserIdx] = {
-            addonUrl: winner.addonUrl,
-            type: winner.type,
-            id: winner.id,
-            name: winner.name,
-            overlapPct,
-          };
-        }
-      }
-    }
-  }
-
-  let uniqueCount = 0;
-  let duplicateCount = 0;
-  let deadCount = 0;
-
-  const items: CatalogScanItemResult[] = indexed.map((entry, idx) => {
-    const { sample } = entry;
-    const itemCount = sample.metas.length;
-    const duplicateOf = duplicateMatches[idx];
-    const exclusiveCount = Math.max(0, itemCount - maxOverlapCounts[idx]);
-
-    let recommendedAction: CatalogRecommendedAction = 'keep_home';
-    if (!sample.ok || itemCount === 0) {
-      recommendedAction = 'dead';
-      deadCount += 1;
-    } else if (duplicateOf) {
-      recommendedAction = 'duplicate';
-      duplicateCount += 1;
-    } else {
-      uniqueCount += 1;
-    }
-
-    return {
-      addonUrl: sample.addonUrl,
-      addonName: sample.addonName,
-      type: sample.type,
-      id: sample.id,
-      name: sample.name,
-      ok: sample.ok,
-      latencyMs: sample.latencyMs,
-      ...(sample.error ? { error: sample.error } : {}),
-      itemCount,
-      exclusiveCount,
-      sampleTitles: sample.metas.slice(0, 4).map((m) => m.name),
-      clusterKey: normalizeCatalogClusterKey(sample.type, sample.name),
-      ...(duplicateOf ? { duplicateOf } : {}),
-      recommendedAction,
-    };
-  });
-
-  return {
-    scannedAt: Date.now(),
-    durationMs: Math.max(0, Date.now() - startedAt),
-    totalScanned: items.length,
-    uniqueCount,
-    duplicateCount,
-    deadCount,
-    items,
-    overlapPairs,
-  };
-}
-
-function formatCatalogError(error: unknown): string {
-  if (axios.isAxiosError(error)) {
-    if (error.code === 'ECONNABORTED') return 'Timeout';
-    if (error.response?.status) return `HTTP ${error.response.status}`;
-    if (error.code) return error.code;
-  }
-  return error instanceof Error ? error.message : 'Inacessível';
-}
-
 async function fetchUpstreamCatalogMetas(
   addonUrl: string,
   type: string,
@@ -492,62 +274,6 @@ async function fetchUpstreamCatalogMetas(
     }
     throw err;
   }
-}
-
-export async function scanCatalogsOverlap(
-  targets: CatalogScanTarget[],
-  timeoutMs = 3500,
-): Promise<CatalogScanReport> {
-  const startedAt = Date.now();
-  const boundedTargets = targets.slice(0, 80);
-  const samples: RawCatalogSample[] = new Array(boundedTargets.length);
-
-  let cursor = 0;
-  const workerCount = Math.min(SCAN_CONCURRENCY, Math.max(1, boundedTargets.length));
-
-  const workers = Array.from({ length: workerCount }, async () => {
-    while (cursor < boundedTargets.length) {
-      const idx = cursor;
-      cursor += 1;
-      const target = boundedTargets[idx];
-      const itemStart = Date.now();
-
-      try {
-        const metas = await fetchUpstreamCatalogMetas(
-          target.addonUrl,
-          target.type,
-          target.id,
-          undefined,
-          timeoutMs,
-        );
-        samples[idx] = {
-          addonUrl: target.addonUrl,
-          addonName: target.addonName,
-          type: target.type,
-          id: target.id,
-          name: target.name,
-          ok: true,
-          latencyMs: Date.now() - itemStart,
-          metas,
-        };
-      } catch (err) {
-        samples[idx] = {
-          addonUrl: target.addonUrl,
-          addonName: target.addonName,
-          type: target.type,
-          id: target.id,
-          name: target.name,
-          ok: false,
-          latencyMs: Date.now() - itemStart,
-          error: formatCatalogError(err),
-          metas: [],
-        };
-      }
-    }
-  });
-
-  await Promise.all(workers);
-  return analyzeCatalogOverlap(samples, startedAt);
 }
 
 interface CatalogCacheEntry {

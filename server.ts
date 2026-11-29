@@ -12,14 +12,13 @@ import type { Request, Response, NextFunction } from 'express';
 import {
   STREMIO_CLIENT_HEADERS,
   decodeConfigBase64Url,
+  sanitizeConfig,
   type StreamHubConfig,
 } from './src/core/config.ts';
 import {
   buildCatalogExtraSegment,
   clearCatalogCache,
   fetchAggregatedCatalog,
-  scanCatalogsOverlap,
-  type CatalogScanTarget,
 } from './src/core/catalogs.ts';
 import {
   buildManifest,
@@ -38,6 +37,7 @@ import {
   clearTvM3uCache,
   collectTvChannelsForConfig,
   generateM3uPlaylistForConfig,
+  probeTvChannelsForConfig,
   resolveLiveTvStream,
   rewriteHlsManifestUrls,
   verifyPublicDnsHost,
@@ -138,7 +138,8 @@ function setM3uHeaders(res: Response, asDownload = false): void {
 function resolveRequestBaseOrigin(req: Request): string {
   const host = req.get('host')?.trim();
   if (host && !/[\r\n\s/\\]/.test(host)) {
-    const proto = req.protocol === 'https' ? 'https' : 'http';
+    const forwardedProto = req.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+    const proto = req.protocol === 'https' || forwardedProto === 'https' ? 'https' : 'http';
     return `${proto}://${host}`;
   }
   return normalizeBaseUrl(process.env.PUBLIC_URL) || `http://localhost:${PORT}`;
@@ -449,7 +450,10 @@ async function createServer() {
         return;
       }
 
-      if (!useProxy) {
+      const hasProxyHeaders = Boolean(
+        resolved.proxyHeaders && Object.keys(resolved.proxyHeaders).length > 0,
+      );
+      if (!useProxy && !hasProxyHeaders && !resolved.notWebReady) {
         res.setHeader('Cache-Control', 'no-store');
         res.redirect(302, resolved.url);
         return;
@@ -473,7 +477,7 @@ async function createServer() {
         const hopRes = await axios.get<NodeJS.ReadableStream>(currentTargetUrl, {
           headers: upstreamHeaders,
           responseType: 'stream',
-          timeout: 12000,
+          timeout: 20000,
           maxRedirects: 0,
           signal: controller.signal,
           httpAgent: sharedHttpAgent,
@@ -632,42 +636,46 @@ async function createServer() {
     res.json({ results });
   });
 
-  app.post('/api/catalogs/scan', express.json({ limit: '64kb' }), async (req: Request, res: Response) => {
+  app.post('/api/tv/probe-channels', express.json({ limit: '64kb' }), async (req: Request, res: Response) => {
     setStremioJsonHeaders(res);
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
-      targets?: unknown;
+      addons?: unknown;
+      maxChannels?: unknown;
+      force?: unknown;
     };
-    const rawTargets = Array.isArray(body.targets) ? body.targets : [];
-    const targets: CatalogScanTarget[] = [];
 
-    for (const entry of rawTargets) {
-      if (!entry || typeof entry !== 'object') continue;
-      const obj = entry as Record<string, unknown>;
-      const addonUrl = typeof obj.addonUrl === 'string' ? obj.addonUrl.trim() : '';
-      const type = typeof obj.type === 'string' ? obj.type.trim() : '';
-      const id = typeof obj.id === 'string' ? obj.id.trim() : '';
-      const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : id;
-      const addonName = typeof obj.addonName === 'string' ? obj.addonName.trim() : undefined;
-      if (!addonUrl || !type || !id) continue;
-      targets.push({ addonUrl, addonName, type, id, name });
-      if (targets.length >= 80) break;
-    }
-
-    if (targets.length === 0) {
+    const sanitized = sanitizeConfig({ addons: body.addons });
+    if (sanitized.addons.length === 0) {
       res.json({
-        scannedAt: Date.now(),
+        probedAt: Date.now(),
         durationMs: 0,
-        totalScanned: 0,
-        uniqueCount: 0,
-        duplicateCount: 0,
-        deadCount: 0,
-        items: [],
+        totalChannels: 0,
+        probedCount: 0,
+        onlineCount: 0,
+        offlineCount: 0,
+        truncated: false,
+        channels: [],
       });
       return;
     }
 
-    const report = await scanCatalogsOverlap(targets);
-    res.json(report);
+    const rawMax = typeof body.maxChannels === 'number' && Number.isFinite(body.maxChannels)
+      ? Math.round(body.maxChannels)
+      : 24;
+    const maxChannels = Math.min(40, Math.max(1, rawMax));
+    const forceRefresh = body.force === true;
+
+    try {
+      const report = await probeTvChannelsForConfig(sanitized, '', {
+        maxChannels,
+        forceRefresh,
+      });
+      res.status(200).json(report);
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao sondar canais de TV.',
+      });
+    }
   });
 
   app.post('/api/profile-cache/invalidate', express.json({ limit: '8kb' }), (req: Request, res: Response) => {

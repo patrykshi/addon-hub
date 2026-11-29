@@ -30,7 +30,11 @@ import {
   type AddonEntry,
   type StreamHubConfig,
 } from './core/config.ts';
-import { countResolvedCatalogShelves } from './core/catalogShared.ts';
+import {
+  appendDiscoveredCatalogRules,
+  countResolvedCatalogShelves,
+  type DiscoveredCatalogInput,
+} from './core/catalogShared.ts';
 import { loadLocalDraft, saveLocalDraft } from './core/localDraft.ts';
 import type { ManifestProbeResult } from './core/probe.ts';
 import { isTvCatalog } from './core/tvM3uShared.ts';
@@ -113,6 +117,13 @@ export default function App() {
   const [validationError, setValidationError] = useState('');
   const [probeMap, setProbeMap] = useState<Record<string, AddonProbeState>>({});
   const customNamedUrlsRef = useRef<Set<string>>(new Set());
+  const catalogInitializedUrlsRef = useRef<Set<string>>(
+    new Set(
+      initialState.config.catalogs && initialState.config.catalogs.length > 0
+        ? initialState.config.addons.map((a) => a.url)
+        : [],
+    ),
+  );
 
   // Estado de Usuário & Perfis na Nuvem (Firebase Auth + Firestore)
   const [user, setUser] = useState<User | null>(null);
@@ -149,27 +160,54 @@ export default function App() {
     });
 
     const activeByUrl = new Map<string, ManifestProbeResult>();
+    const newlyDiscoveredCatalogs: DiscoveredCatalogInput[] = [];
+
     for (const item of results) {
       if (item.active && (item.name || item.logo)) {
         activeByUrl.set(item.url, item);
       }
+      if (item.active && !catalogInitializedUrlsRef.current.has(item.url)) {
+        catalogInitializedUrlsRef.current.add(item.url);
+        for (const cat of item.catalogs || []) {
+          newlyDiscoveredCatalogs.push({
+            addonUrl: item.url,
+            type: cat.type,
+            id: cat.id,
+            name: cat.name?.trim() || cat.id,
+            searchRequired: cat.searchRequired,
+          });
+        }
+      }
     }
 
-    if (activeByUrl.size > 0) {
-      setConfig((prev) => ({
-        ...prev,
-        addons: prev.addons.map((item) => {
-          const hit = activeByUrl.get(item.url);
-          if (!hit) return item;
-          const shouldAdoptManifestName =
-            Boolean(hit.name) && !customNamedUrlsRef.current.has(item.url);
-          return {
-            ...item,
-            name: shouldAdoptManifestName && hit.name ? hit.name : item.name,
-            logo: hit.logo || item.logo,
-          };
-        }),
-      }));
+    if (activeByUrl.size > 0 || newlyDiscoveredCatalogs.length > 0) {
+      setConfig((prev) => {
+        const nextAddons =
+          activeByUrl.size > 0
+            ? prev.addons.map((item) => {
+                const hit = activeByUrl.get(item.url);
+                if (!hit) return item;
+                const shouldAdoptManifestName =
+                  Boolean(hit.name) && !customNamedUrlsRef.current.has(item.url);
+                return {
+                  ...item,
+                  name: shouldAdoptManifestName && hit.name ? hit.name : item.name,
+                  logo: hit.logo || item.logo,
+                };
+              })
+            : prev.addons;
+
+        const nextCatalogs =
+          newlyDiscoveredCatalogs.length > 0
+            ? appendDiscoveredCatalogRules(prev.catalogs, newlyDiscoveredCatalogs)
+            : prev.catalogs;
+
+        return {
+          ...prev,
+          addons: nextAddons,
+          ...(nextCatalogs && nextCatalogs.length > 0 ? { catalogs: nextCatalogs } : {}),
+        };
+      });
     }
   }, []);
 
@@ -263,6 +301,11 @@ export default function App() {
     void fetchSingleProfile(initialState.profileIdFromUrl)
       .then((loaded) => {
         if (cancelled || !loaded) return;
+        catalogInitializedUrlsRef.current = new Set(
+          loaded.config.catalogs && loaded.config.catalogs.length > 0
+            ? loaded.config.addons.map((a) => a.url)
+            : [],
+        );
         setConfig((prev) => ({
           ...loaded.config,
           tmdbApiKey: prev.tmdbApiKey || userTmdbSecret || '',
@@ -349,6 +392,11 @@ export default function App() {
               didAutoLoadDefault = true;
               const target =
                 list.find((p) => p.id === account.defaultProfileId) || list[0];
+              catalogInitializedUrlsRef.current = new Set(
+                target.config.catalogs && target.config.catalogs.length > 0
+                  ? target.config.addons.map((a) => a.url)
+                  : [],
+              );
               setConfig({
                 ...target.config,
                 tmdbApiKey: savedTmdb || '',
@@ -508,6 +556,11 @@ export default function App() {
     setValidationError('');
     setActiveProfileId(profile.id);
     setProfileNameInput(profile.name);
+    catalogInitializedUrlsRef.current = new Set(
+      profile.config.catalogs && profile.config.catalogs.length > 0
+        ? profile.config.addons.map((a) => a.url)
+        : [],
+    );
     setConfig({
       ...profile.config,
       tmdbApiKey: config.tmdbApiKey || userTmdbSecret || '',
@@ -580,6 +633,7 @@ export default function App() {
 
     if (urlChanged) {
       customNamedUrlsRef.current.delete(oldUrl);
+      catalogInitializedUrlsRef.current.delete(oldUrl);
     }
     if (keepCustomName) {
       customNamedUrlsRef.current.add(updated.url);
@@ -609,6 +663,7 @@ export default function App() {
 
   const handleRemoveAddon = (url: string) => {
     customNamedUrlsRef.current.delete(url);
+    catalogInitializedUrlsRef.current.delete(url);
     setConfig((prev) => ({
       ...prev,
       addons: prev.addons.filter((item) => item.url !== url),
@@ -745,7 +800,7 @@ export default function App() {
       {
         id: 'catalogs',
         index: '02',
-        label: 'Catálogos & Raio-X',
+        label: 'Catálogos',
         shortLabel: 'Catálogos',
         summary: catalogSummary,
         completed: activeCatalogsCount > 0,
@@ -832,7 +887,7 @@ export default function App() {
         secondaryMeta:
           activeCatalogsCount > 0
             ? `${homeCatalogsCount} Home · ${discoveredCatalogsCount} fontes`
-            : 'Mesclagem inteligente',
+            : 'Edição e mesclagem manual',
         state: activeCatalogsCount > 0 ? 'ready' : 'idle',
       },
       {
@@ -893,9 +948,9 @@ export default function App() {
         'Conecte seus addons compatíveis com Stremio para validar disponibilidade, logos e catálogos expostos.',
     },
     catalogs: {
-      title: 'Curadoria de Catálogos',
+      title: 'Catálogos & Mesclagem Manual',
       subtitle:
-        'Use o Raio-X para eliminar listas duplicadas, mesclar grupos e manter sua tela inicial limpa.',
+        'Todos os catálogos dos seus addons aparecem diretamente aqui: renomeie, escolha Home/Busca/Off ou selecione para mesclar manualmente.',
     },
     filters: {
       title: 'Filtros e Motor Anti-Mismatch',
@@ -1009,7 +1064,6 @@ export default function App() {
                   probeMap={probeMap}
                   config={config}
                   onChange={setConfig}
-                  defaultExpanded
                   onGoToM3u={() => {
                     if (!activeProfileId && !generatedEncoded && config.addons.length > 0) {
                       handleGenerate();
@@ -1050,6 +1104,7 @@ export default function App() {
 
               {activeStep === 'deploy' && (
                 <LinkOutputPanel
+                  addons={config.addons}
                   encodedConfig={generatedEncoded}
                   activeProfileId={activeProfileId}
                   activeProfileName={activeSavedProfile?.name || profileNameInput}
@@ -1105,7 +1160,13 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      if (nextStep.id === 'deploy' && config.addons.length > 0 && !generatedEncoded && !activeProfileId) {
+                      if (
+                        nextStep.id === 'deploy' &&
+                        config.addons.length > 0 &&
+                        !generatedEncoded &&
+                        !activeProfileId &&
+                        detectedTvCatalogs.length === 0
+                      ) {
                         handleGenerate();
                       } else {
                         setActiveStep(nextStep.id);

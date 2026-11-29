@@ -42,6 +42,32 @@ export interface TvM3uSummary {
   addons: TvM3uAddonDiagnostic[];
 }
 
+export type TvChannelProbeStatus = 'online' | 'offline';
+
+export interface TvChannelProbeItem {
+  addonIndex: number;
+  addonName: string;
+  catalogType: string;
+  channelId: string;
+  name: string;
+  group: string;
+  logo?: string;
+  status: TvChannelProbeStatus;
+  latencyMs: number;
+  error?: string;
+}
+
+export interface TvChannelProbeReport {
+  probedAt: number;
+  durationMs: number;
+  totalChannels: number;
+  probedCount: number;
+  onlineCount: number;
+  offlineCount: number;
+  truncated: boolean;
+  channels: TvChannelProbeItem[];
+}
+
 const STRICT_TV_TYPES = new Set([
   'tv',
   'channel',

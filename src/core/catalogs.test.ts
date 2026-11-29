@@ -2,57 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CatalogCache,
-  analyzeCatalogOverlap,
-  analyzeCatalogSemantics,
+  appendDiscoveredCatalogRules,
+  applyManualMergeGroup,
   buildCatalogExtraSegment,
   buildManifestCatalogs,
-  buildSmartCatalogPlan,
+  dissolveManualMergeGroup,
   interleaveAndDedupeMetas,
-  makeCatalogItemKey,
-  materializeSmartPlanToRules,
-  normalizeCatalogClusterKey,
+  renameManualMergeGroup,
   resolveManifestCatalogRoute,
   trimCatalogMeta,
-  type RawCatalogSample,
 } from './catalogs.ts';
 import type { StreamHubConfig } from './config.ts';
 
-test('normalizeCatalogClusterKey separates platform, intent, and genre cleanly', () => {
-  assert.equal(
-    normalizeCatalogClusterKey('movie', '🔥 Filmes Em Alta BR (HD)'),
-    'movie:i:trending',
-  );
-  assert.equal(
-    normalizeCatalogClusterKey('movie', 'Trending Movies 4K'),
-    'movie:i:trending',
-  );
-  assert.equal(
-    normalizeCatalogClusterKey('movie', 'Top 10 Netflix'),
-    'movie:p:netflix|i:top10',
-  );
-  assert.equal(
-    normalizeCatalogClusterKey('movie', 'Em Alta Netflix'),
-    'movie:p:netflix|i:trending',
-  );
-  assert.equal(
-    normalizeCatalogClusterKey('series', 'Lançamentos Netflix 1080p'),
-    'series:p:netflix|i:releases',
-  );
-  assert.equal(
-    normalizeCatalogClusterKey('series', 'HBO Max Séries'),
-    'series:p:max',
-  );
-
-  // Verificação direta da regra crítica: Top 10 Netflix != Em Alta Netflix != Em Alta
-  const top10Netflix = analyzeCatalogSemantics('movie', 'Top 10 Netflix');
-  const trendingNetflix = analyzeCatalogSemantics('movie', 'Em Alta Netflix');
-  const trendingGeneral = analyzeCatalogSemantics('movie', 'Em Alta');
-  assert.notEqual(top10Netflix.clusterKey, trendingNetflix.clusterKey);
-  assert.notEqual(trendingNetflix.clusterKey, trendingGeneral.clusterKey);
-  assert.notEqual(top10Netflix.clusterKey, trendingGeneral.clusterKey);
-});
-
-test('buildManifestCatalogs maps home, search_only, and merged groups cleanly', () => {
+test('buildManifestCatalogs maps home, search_only, and manually merged groups cleanly', () => {
   const cfg: StreamHubConfig = {
     addons: [
       { url: 'https://addon-a.example/manifest.json', name: 'Addon A' },
@@ -114,64 +76,58 @@ test('buildManifestCatalogs maps home, search_only, and merged groups cleanly', 
   assert.equal(resolvedGroup.rules.length, 2);
 });
 
-test('analyzeCatalogOverlap detects >=70% Szymkiewicz-Simpson duplicates across IMDb/TMDB IDs and flags dead catalogs', () => {
-  const samples: RawCatalogSample[] = [
+test('appendDiscoveredCatalogRules exposes all non-TV catalogs, preserves existing edits, and skips TV catalogs', () => {
+  const addonA = 'https://addon-a.example/manifest.json';
+  const existing = [
     {
-      addonUrl: 'https://fast-rich.example/manifest.json',
-      addonName: 'Addon Rico',
+      addonUrl: addonA,
       type: 'movie',
-      id: 'trending_rich',
-      name: 'Trending Filmes',
-      ok: true,
-      latencyMs: 120,
-      metas: [
-        { id: 'tt0137523', type: 'movie', name: 'Fight Club', releaseInfo: '1999' },
-        { id: 'tt0111161', type: 'movie', name: 'The Shawshank Redemption', releaseInfo: '1994' },
-        { id: 'tt0468569', type: 'movie', name: 'The Dark Knight', releaseInfo: '2008' },
-        { id: 'tt1375666', type: 'movie', name: 'Inception', releaseInfo: '2010' },
-        { id: 'tt0816692', type: 'movie', name: 'Interstellar', releaseInfo: '2014' },
-      ],
-    },
-    {
-      addonUrl: 'https://clone-slow.example/manifest.json',
-      addonName: 'Addon Clone',
-      type: 'movie',
-      id: 'popular_clone',
-      name: 'Populares BR',
-      ok: true,
-      latencyMs: 650,
-      metas: [
-        { id: 'tmdb:550', type: 'movie', name: 'Fight Club', releaseInfo: '1999' },
-        { id: 'tmdb:278', type: 'movie', name: 'The Shawshank Redemption', releaseInfo: '1994' },
-        { id: 'tmdb:155', type: 'movie', name: 'The Dark Knight', releaseInfo: '2008' },
-        { id: 'tmdb:27205', type: 'movie', name: 'Inception', releaseInfo: '2010' },
-      ],
-    },
-    {
-      addonUrl: 'https://dead.example/manifest.json',
-      addonName: 'Addon Morto',
-      type: 'movie',
-      id: 'broken',
-      name: 'Catálogo Offline',
-      ok: false,
-      latencyMs: 3500,
-      error: 'Timeout',
-      metas: [],
+      id: 'pop',
+      name: 'Meu Nome Editado',
+      mode: 'home' as const,
     },
   ];
 
-  const report = analyzeCatalogOverlap(samples, Date.now());
-  assert.equal(report.totalScanned, 3);
-  assert.equal(report.uniqueCount, 1);
-  assert.equal(report.duplicateCount, 1);
-  assert.equal(report.deadCount, 1);
+  const result = appendDiscoveredCatalogRules(existing, [
+    { addonUrl: addonA, type: 'movie', id: 'pop', name: 'Populares Original' },
+    { addonUrl: addonA, type: 'series', id: 'search_only', name: 'Buscar Séries', searchRequired: true },
+    { addonUrl: addonA, type: 'tv', id: 'live_br', name: 'Canais Brasil' },
+  ]);
 
-  assert.equal(report.items[0].recommendedAction, 'keep_home');
-  assert.equal(report.items[0].exclusiveCount, 1);
-  assert.equal(report.items[1].recommendedAction, 'duplicate');
-  assert.equal(report.items[1].duplicateOf?.overlapPct, 100);
-  assert.equal(report.items[1].duplicateOf?.id, 'trending_rich');
-  assert.equal(report.items[2].recommendedAction, 'dead');
+  assert.equal(result.length, 2);
+  assert.equal(result[0].name, 'Meu Nome Editado');
+  assert.equal(result[1].id, 'search_only');
+  assert.equal(result[1].mode, 'search_only');
+});
+
+test('manual merge helpers create, rename, and dissolve merge groups cleanly', () => {
+  const addonA = 'https://addon-a.example/manifest.json';
+  const addonB = 'https://addon-b.example/manifest.json';
+
+  const initial = appendDiscoveredCatalogRules([], [
+    { addonUrl: addonA, type: 'movie', id: 'm1', name: 'Populares A' },
+    { addonUrl: addonB, type: 'movie', id: 'm2', name: 'Em Alta B' },
+    { addonUrl: addonB, type: 'series', id: 's1', name: 'Séries B' },
+  ]);
+
+  const merged = applyManualMergeGroup(
+    initial,
+    [
+      { addonUrl: addonA, type: 'movie', id: 'm1', name: 'Populares A' },
+      { addonUrl: addonB, type: 'movie', id: 'm2', name: 'Em Alta B' },
+    ],
+    'Meus Filmes',
+  );
+
+  assert.equal(merged.filter((r) => r.mergeGroup === 'Meus Filmes').length, 2);
+  assert.equal(merged.find((r) => r.id === 's1')?.mergeGroup, undefined);
+
+  const renamed = renameManualMergeGroup(merged, 'movie', 'Meus Filmes', 'Filmes Favoritos');
+  assert.equal(renamed.filter((r) => r.mergeGroup === 'Filmes Favoritos').length, 2);
+
+  const dissolved = dissolveManualMergeGroup(renamed, 'movie', 'Filmes Favoritos');
+  assert.equal(dissolved.length, 3);
+  assert.equal(dissolved.every((r) => r.mergeGroup === undefined), true);
 });
 
 test('trimCatalogMeta strips heavy fields and truncates long descriptions', () => {
@@ -227,202 +183,9 @@ test('CatalogCache honors fresh vs stale SWR windows and buildCatalogExtraSegmen
   assert.equal(cache.getStale('k1', 1500)?.length, 1);
   assert.equal(cache.getStale('k1', 5500), undefined);
 
-  assert.equal(buildCatalogExtraSegment(undefined, { search: 'fight club', skip: '20' }), 'search=fight%20club&skip=20');
+  assert.equal(
+    buildCatalogExtraSegment(undefined, { search: 'fight club', skip: '20' }),
+    'search=fight%20club&skip=20',
+  );
   assert.equal(buildCatalogExtraSegment('skip=40.json', { search: 'ignored' }), 'skip=40');
-});
-
-test('buildSmartCatalogPlan keeps Top 10 Netflix, Em Alta Netflix, and Em Alta strictly separate while merging true equivalents', () => {
-  const addonA = 'https://addon-a.example/manifest.json';
-  const addonB = 'https://addon-b.example/manifest.json';
-
-  const inputs = [
-    {
-      key: makeCatalogItemKey(addonA, 'movie', 'nfx_top10'),
-      addonUrl: addonA,
-      addonName: 'Addon A',
-      type: 'movie',
-      id: 'nfx_top10',
-      defaultName: 'Top 10 Netflix',
-    },
-    {
-      key: makeCatalogItemKey(addonB, 'movie', 'netflix_top_10'),
-      addonUrl: addonB,
-      addonName: 'Addon B',
-      type: 'movie',
-      id: 'netflix_top_10',
-      defaultName: 'Netflix Top 10 Filmes (HD)',
-    },
-    {
-      key: makeCatalogItemKey(addonA, 'movie', 'nfx_trending'),
-      addonUrl: addonA,
-      addonName: 'Addon A',
-      type: 'movie',
-      id: 'nfx_trending',
-      defaultName: 'Em Alta Netflix',
-    },
-    {
-      key: makeCatalogItemKey(addonB, 'movie', 'nfx_hot'),
-      addonUrl: addonB,
-      addonName: 'Addon B',
-      type: 'movie',
-      id: 'nfx_hot',
-      defaultName: 'Trending Netflix',
-    },
-    {
-      key: makeCatalogItemKey(addonA, 'movie', 'general_trending'),
-      addonUrl: addonA,
-      addonName: 'Addon A',
-      type: 'movie',
-      id: 'general_trending',
-      defaultName: 'Em Alta',
-    },
-    {
-      key: makeCatalogItemKey(addonB, 'movie', 'general_popular'),
-      addonUrl: addonB,
-      addonName: 'Addon B',
-      type: 'movie',
-      id: 'general_popular',
-      defaultName: 'Filmes Populares BR',
-    },
-    {
-      key: makeCatalogItemKey(addonA, 'movie', 'horror_pt'),
-      addonUrl: addonA,
-      addonName: 'Addon A',
-      type: 'movie',
-      id: 'horror_pt',
-      defaultName: 'Filmes de Terror',
-    },
-    {
-      key: makeCatalogItemKey(addonB, 'movie', 'horror_en'),
-      addonUrl: addonB,
-      addonName: 'Addon B',
-      type: 'movie',
-      id: 'horror_en',
-      defaultName: 'Horror Movies',
-    },
-  ];
-
-  const plan = buildSmartCatalogPlan(inputs);
-  // Esperado: 4 prateleiras distintas, cada uma com 2 fontes mescladas
-  assert.equal(plan.length, 4);
-
-  const byName = new Map(plan.map((s) => [s.suggestedName, s]));
-  assert.equal(byName.get('Top 10 · Netflix')?.items.length, 2);
-  assert.equal(byName.get('Em Alta · Netflix')?.items.length, 2);
-  assert.equal(byName.get('Populares e Em Alta')?.items.length, 2);
-  assert.equal(byName.get('Terror')?.items.length, 2);
-
-  const rules = materializeSmartPlanToRules(plan, 'home');
-  assert.equal(rules.length, 8);
-  assert.equal(rules.filter((r) => r.mergeGroup === 'Top 10 · Netflix').length, 2);
-  assert.equal(rules.filter((r) => r.mergeGroup === 'Em Alta · Netflix').length, 2);
-});
-
-test('buildSmartCatalogPlan never auto-merges catalogs from the same addon and uses Raio-X overlap for obscure names without violating platform firewall', () => {
-  const addonA = 'https://addon-a.example/manifest.json';
-  const addonB = 'https://addon-b.example/manifest.json';
-
-  const samples: RawCatalogSample[] = [
-    {
-      addonUrl: addonA,
-      addonName: 'Addon A',
-      type: 'movie',
-      id: 'same_pop',
-      name: 'Populares',
-      ok: true,
-      latencyMs: 100,
-      metas: [
-        { id: 'tt0137523', type: 'movie', name: 'Fight Club' },
-        { id: 'tt0111161', type: 'movie', name: 'Shawshank' },
-      ],
-    },
-    {
-      addonUrl: addonA,
-      addonName: 'Addon A',
-      type: 'movie',
-      id: 'same_trend',
-      name: 'Em Alta',
-      ok: true,
-      latencyMs: 110,
-      metas: [
-        { id: 'tt0137523', type: 'movie', name: 'Fight Club' },
-        { id: 'tt0111161', type: 'movie', name: 'Shawshank' },
-      ],
-    },
-    {
-      addonUrl: addonA,
-      addonName: 'Addon A',
-      type: 'movie',
-      id: 'obscure_a',
-      name: 'Seleção Especial 2026',
-      ok: true,
-      latencyMs: 120,
-      metas: [
-        { id: 'tt0468569', type: 'movie', name: 'The Dark Knight' },
-        { id: 'tt1375666', type: 'movie', name: 'Inception' },
-        { id: 'tt0816692', type: 'movie', name: 'Interstellar' },
-        { id: 'tt0133093', type: 'movie', name: 'The Matrix' },
-      ],
-    },
-    {
-      addonUrl: addonB,
-      addonName: 'Addon B',
-      type: 'movie',
-      id: 'obscure_b',
-      name: 'Curadoria Semanal',
-      ok: true,
-      latencyMs: 140,
-      metas: [
-        { id: 'tt0468569', type: 'movie', name: 'The Dark Knight' },
-        { id: 'tt1375666', type: 'movie', name: 'Inception' },
-        { id: 'tt0816692', type: 'movie', name: 'Interstellar' },
-        { id: 'tt0133093', type: 'movie', name: 'The Matrix' },
-      ],
-    },
-    {
-      addonUrl: addonB,
-      addonName: 'Addon B',
-      type: 'movie',
-      id: 'prime_clone',
-      name: 'Prime Video Seleção',
-      ok: true,
-      latencyMs: 150,
-      metas: [
-        { id: 'tt0468569', type: 'movie', name: 'The Dark Knight' },
-        { id: 'tt1375666', type: 'movie', name: 'Inception' },
-        { id: 'tt0816692', type: 'movie', name: 'Interstellar' },
-        { id: 'tt0133093', type: 'movie', name: 'The Matrix' },
-      ],
-    },
-  ];
-
-  const report = analyzeCatalogOverlap(samples, Date.now());
-  const inputs = samples.map((s) => ({
-    key: makeCatalogItemKey(s.addonUrl, s.type, s.id),
-    addonUrl: s.addonUrl,
-    addonName: s.addonName || 'Addon',
-    type: s.type,
-    id: s.id,
-    defaultName: s.name,
-  }));
-
-  const plan = buildSmartCatalogPlan(inputs, report);
-
-  // same_pop e same_trend do mesmo addon NÃO devem se fundir
-  const popShelf = plan.find((s) => s.items.some((i) => i.id === 'same_pop'));
-  const trendShelf = plan.find((s) => s.items.some((i) => i.id === 'same_trend'));
-  assert.ok(popShelf && trendShelf);
-  assert.notEqual(popShelf.id, trendShelf.id);
-
-  // obscure_a + obscure_b (addons diferentes, sem plataforma, 100% overlap) DEVEM se fundir
-  const obscureShelf = plan.find((s) => s.items.some((i) => i.id === 'obscure_a'));
-  assert.ok(obscureShelf);
-  assert.equal(obscureShelf.items.length, 2);
-  assert.equal(obscureShelf.items.some((i) => i.id === 'obscure_b'), true);
-
-  // prime_clone (plataforma Prime Video) NÃO pode se fundir com catálogo genérico mesmo com 100% overlap
-  const primeShelf = plan.find((s) => s.items.some((i) => i.id === 'prime_clone'));
-  assert.ok(primeShelf);
-  assert.equal(primeShelf.items.length, 1);
-  assert.notEqual(primeShelf.id, obscureShelf.id);
 });

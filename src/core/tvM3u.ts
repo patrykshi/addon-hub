@@ -2,6 +2,7 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import axios from 'axios';
 import {
+  STREMIO_CLIENT_HEADERS,
   getAddonCatalogEndpoint,
   getAddonStreamEndpoint,
   swapPipeEncoding,
@@ -15,22 +16,32 @@ import {
   extractAddonBlockSignal,
   fetchWithFallback,
   globalAddonCircuitBreaker,
+  sharedHttpAgent,
+  sharedHttpsAgent,
 } from './streamCache.ts';
 import {
   encodeTvChannelId,
   formatM3uPlaylist,
   isTvCatalog,
   type TvChannelEntry,
+  type TvChannelProbeItem,
+  type TvChannelProbeReport,
   type TvM3uAddonDiagnostic,
   type TvM3uSummary,
 } from './tvM3uShared.ts';
 
-const TV_CATALOG_FETCH_TIMEOUT_MS = 5500;
-const TV_STREAM_RESOLVE_TIMEOUT_MS = 5500;
+const TV_CATALOG_FETCH_TIMEOUT_MS = 12000;
+const TV_STREAM_RESOLVE_TIMEOUT_MS = 20000;
+const TV_PROBE_STREAM_RESOLVE_TIMEOUT_MS = 4500;
+const TV_PROBE_HTTP_CHECK_TIMEOUT_MS = 3500;
+const TV_PROBE_DEFAULT_MAX_CHANNELS = 24;
+const TV_PROBE_HARD_MAX_CHANNELS = 40;
+const TV_PROBE_CONCURRENCY = 6;
 const MAX_CHANNELS_PER_CATALOG = 1500;
 const MAX_TOTAL_M3U_CHANNELS = 3000;
 const TV_PLAYLIST_CACHE_TTL_MS = 3 * 60 * 1000;
 const TV_STREAM_CACHE_TTL_MS = 15 * 1000;
+const TV_PROBE_CACHE_TTL_MS = 60 * 1000;
 
 interface RawTvMeta {
   id: string;
@@ -44,6 +55,7 @@ export interface ResolvedLiveStream {
   url: string;
   title?: string;
   proxyHeaders?: Record<string, string>;
+  notWebReady?: boolean;
 }
 
 const ALLOWED_PROXY_HEADER_NAMES = new Set([
@@ -165,6 +177,7 @@ export function pickBestLiveHttpStream(
     url: string;
     title?: string;
     proxyHeaders?: Record<string, string>;
+    notWebReady?: boolean;
     score: number;
     originalIdx: number;
   }> = [];
@@ -189,15 +202,17 @@ export function pickBestLiveHttpStream(
     else if (/\b(720p|hd)\b/.test(combinedText)) score += 10;
     if (/\b(pt-?br|brasil|br|dublado)\b/.test(combinedText)) score += 10;
 
-    const proxyHeaders = sanitizeProxyHeaders(
-      (stream.behaviorHints as { proxyHeaders?: { request?: unknown } } | undefined)?.proxyHeaders
-        ?.request,
-    );
+    const behaviorHints = stream.behaviorHints as
+      | { notWebReady?: unknown; proxyHeaders?: { request?: unknown } }
+      | undefined;
+    const proxyHeaders = sanitizeProxyHeaders(behaviorHints?.proxyHeaders?.request);
+    const notWebReady = behaviorHints?.notWebReady === true;
 
     candidates.push({
       url: rawUrl,
       title: stream.title || stream.name,
       proxyHeaders,
+      notWebReady,
       score,
       originalIdx: i,
     });
@@ -216,6 +231,7 @@ export function pickBestLiveHttpStream(
       url: chosen.url,
       title: chosen.title,
       proxyHeaders: chosen.proxyHeaders,
+      ...(chosen.notWebReady ? { notWebReady: true } : {}),
     };
   }
 
@@ -225,6 +241,7 @@ export function pickBestLiveHttpStream(
     url: best.url,
     title: best.title,
     proxyHeaders: best.proxyHeaders,
+    ...(best.notWebReady ? { notWebReady: true } : {}),
   };
 }
 
@@ -350,10 +367,15 @@ const liveStreamResolveCache = new Map<
   string,
   { stream: ResolvedLiveStream; cachedAt: number }
 >();
+const tvProbeReportCache = new Map<
+  string,
+  { report: TvChannelProbeReport; cachedAt: number }
+>();
 
 export function clearTvM3uCache(): void {
   tvDatasetCache.clear();
   liveStreamResolveCache.clear();
+  tvProbeReportCache.clear();
 }
 
 function buildDatasetCacheKey(config: StreamHubConfig, routePrefix: string): string {
@@ -567,16 +589,23 @@ export async function resolveLiveTvStream(
   type: string,
   channelId: string,
   streamIndex?: number,
+  options?: { timeoutMs?: number; allowUnsafeUrlForTesting?: boolean },
 ): Promise<ResolvedLiveStream | null> {
-  const cacheKey = `${addon.url}::${type}::${channelId}::${streamIndex ?? 'best'}`;
+  const allowUnsafe = Boolean(options?.allowUnsafeUrlForTesting);
+  const cacheKey = `${addon.url}::${type}::${channelId}::${streamIndex ?? 'best'}::${allowUnsafe ? 'test' : 'prod'}`;
   const cached = liveStreamResolveCache.get(cacheKey);
   if (cached && Date.now() - cached.cachedAt <= TV_STREAM_CACHE_TTL_MS) {
     return cached.stream;
   }
 
   const endpoint = getAddonStreamEndpoint(addon.url, type, channelId);
-  const result = await fetchAddonWithRetry(endpoint, TV_STREAM_RESOLVE_TIMEOUT_MS);
-  const picked = pickBestLiveHttpStream(result.streams, streamIndex);
+  const result = await fetchAddonWithRetry(
+    endpoint,
+    options?.timeoutMs ?? TV_STREAM_RESOLVE_TIMEOUT_MS,
+  );
+  const picked = pickBestLiveHttpStream(result.streams, streamIndex, {
+    allowUnsafeUrlForTesting: allowUnsafe,
+  });
   if (!picked) return null;
 
   if (liveStreamResolveCache.size >= 500 && !liveStreamResolveCache.has(cacheKey)) {
@@ -588,6 +617,246 @@ export async function resolveLiveTvStream(
     cachedAt: Date.now(),
   });
   return picked;
+}
+
+async function checkStreamReachability(
+  initialUrl: string,
+  proxyHeaders: Record<string, string> | undefined,
+  timeoutMs: number,
+  allowUnsafeUrlForTesting = false,
+): Promise<{ online: boolean; error?: string }> {
+  const headers: Record<string, string> = {
+    'User-Agent': STREMIO_CLIENT_HEADERS['User-Agent'],
+    ...(proxyHeaders || {}),
+  };
+
+  let currentUrl = initialUrl;
+
+  for (let hop = 0; hop <= 2; hop += 1) {
+    if (!allowUnsafeUrlForTesting) {
+      const safe = await verifyPublicDnsHost(currentUrl);
+      if (!safe) {
+        return { online: false, error: 'Endereço bloqueado' };
+      }
+    }
+
+    const attemptProbe = async (method: 'HEAD' | 'GET') => {
+      const reqHeaders = method === 'GET' ? { ...headers, Range: 'bytes=0-1023' } : headers;
+      const res = await axios.request<NodeJS.ReadableStream>({
+        method,
+        url: currentUrl,
+        headers: reqHeaders,
+        timeout: timeoutMs,
+        maxRedirects: 0,
+        responseType: method === 'GET' ? 'stream' : 'text',
+        httpAgent: sharedHttpAgent,
+        httpsAgent: sharedHttpsAgent,
+        validateStatus: () => true,
+      });
+      if (method === 'GET') {
+        const bodyStream = res.data as (NodeJS.ReadableStream & { destroy?: () => void }) | undefined;
+        bodyStream?.destroy?.();
+      }
+      return res;
+    };
+
+    try {
+      let res = await attemptProbe('HEAD');
+      if (res.status === 405 || res.status === 501 || res.status === 400 || res.status === 403) {
+        res = await attemptProbe('GET');
+      }
+
+      if (
+        res.status >= 300 &&
+        res.status < 400 &&
+        typeof res.headers.location === 'string' &&
+        res.headers.location.trim()
+      ) {
+        if (hop === 2) {
+          return { online: false, error: 'Muitos redirecionamentos' };
+        }
+        currentUrl = new URL(res.headers.location.trim(), currentUrl).toString();
+        continue;
+      }
+
+      if (res.status >= 200 && res.status < 300) {
+        return { online: true };
+      }
+      return { online: false, error: `HTTP ${res.status}` };
+    } catch (err) {
+      return { online: false, error: formatTvFetchError(err) };
+    }
+  }
+
+  return { online: false, error: 'Inacessível' };
+}
+
+export interface ProbeTvChannelsOptions {
+  maxChannels?: number;
+  forceRefresh?: boolean;
+  streamResolveTimeoutMs?: number;
+  httpCheckTimeoutMs?: number;
+  allowUnsafeUrlForTesting?: boolean;
+}
+
+/**
+ * Executa uma sondagem rápida pelo servidor nos canais de TV detectados
+ * para informar status visual simples (online/offline) antes da geração do link final.
+ */
+export async function probeTvChannelsForConfig(
+  config: StreamHubConfig,
+  routePrefix = '',
+  options?: ProbeTvChannelsOptions,
+): Promise<TvChannelProbeReport> {
+  const startedAt = Date.now();
+  const maxChannels = Math.min(
+    TV_PROBE_HARD_MAX_CHANNELS,
+    Math.max(1, Math.round(options?.maxChannels ?? TV_PROBE_DEFAULT_MAX_CHANNELS)),
+  );
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const allowUnsafe = Boolean(options?.allowUnsafeUrlForTesting);
+  const resolveTimeoutMs = options?.streamResolveTimeoutMs ?? TV_PROBE_STREAM_RESOLVE_TIMEOUT_MS;
+  const httpCheckTimeoutMs = options?.httpCheckTimeoutMs ?? TV_PROBE_HTTP_CHECK_TIMEOUT_MS;
+
+  const addonsSig = config.addons.map((a) => `${a.url}|${a.name}`).join(';');
+  const cacheKey = `${addonsSig}::${maxChannels}::${allowUnsafe ? 'test' : 'prod'}`;
+
+  if (!forceRefresh) {
+    const cached = tvProbeReportCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt <= TV_PROBE_CACHE_TTL_MS) {
+      return cached.report;
+    }
+  }
+
+  const { channels } = await collectTvChannelsForConfig(config, routePrefix, forceRefresh);
+  if (channels.length === 0) {
+    return {
+      probedAt: Date.now(),
+      durationMs: Math.max(0, Date.now() - startedAt),
+      totalChannels: 0,
+      probedCount: 0,
+      onlineCount: 0,
+      offlineCount: 0,
+      truncated: false,
+      channels: [],
+    };
+  }
+
+  const targetChannels = channels.slice(0, maxChannels);
+  const results = new Array<TvChannelProbeItem>(targetChannels.length);
+
+  let cursor = 0;
+  const workerCount = Math.min(TV_PROBE_CONCURRENCY, Math.max(1, targetChannels.length));
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (cursor < targetChannels.length) {
+      const idx = cursor;
+      cursor += 1;
+      const ch = targetChannels[idx];
+      const itemStart = Date.now();
+      const addon = config.addons[ch.addonIndex];
+
+      if (!addon) {
+        results[idx] = {
+          addonIndex: ch.addonIndex,
+          addonName: ch.addonName,
+          catalogType: ch.catalogType,
+          channelId: ch.channelId,
+          name: ch.name,
+          group: ch.group,
+          ...(ch.logo ? { logo: ch.logo } : {}),
+          status: 'offline',
+          latencyMs: Date.now() - itemStart,
+          error: 'Addon ausente',
+        };
+        continue;
+      }
+
+      try {
+        const resolved = await resolveLiveTvStream(addon, ch.catalogType, ch.channelId, undefined, {
+          timeoutMs: resolveTimeoutMs,
+          allowUnsafeUrlForTesting: allowUnsafe,
+        });
+
+        if (!resolved) {
+          results[idx] = {
+            addonIndex: ch.addonIndex,
+            addonName: ch.addonName,
+            catalogType: ch.catalogType,
+            channelId: ch.channelId,
+            name: ch.name,
+            group: ch.group,
+            ...(ch.logo ? { logo: ch.logo } : {}),
+            status: 'offline',
+            latencyMs: Date.now() - itemStart,
+            error: 'Sem stream disponível',
+          };
+          continue;
+        }
+
+        const reachability = await checkStreamReachability(
+          resolved.url,
+          resolved.proxyHeaders,
+          httpCheckTimeoutMs,
+          allowUnsafe,
+        );
+
+        results[idx] = {
+          addonIndex: ch.addonIndex,
+          addonName: ch.addonName,
+          catalogType: ch.catalogType,
+          channelId: ch.channelId,
+          name: ch.name,
+          group: ch.group,
+          ...(ch.logo ? { logo: ch.logo } : {}),
+          status: reachability.online ? 'online' : 'offline',
+          latencyMs: Date.now() - itemStart,
+          ...(reachability.error ? { error: reachability.error } : {}),
+        };
+      } catch (err) {
+        results[idx] = {
+          addonIndex: ch.addonIndex,
+          addonName: ch.addonName,
+          catalogType: ch.catalogType,
+          channelId: ch.channelId,
+          name: ch.name,
+          group: ch.group,
+          ...(ch.logo ? { logo: ch.logo } : {}),
+          status: 'offline',
+          latencyMs: Date.now() - itemStart,
+          error: formatTvFetchError(err),
+        };
+      }
+    }
+  });
+
+  await Promise.all(workers);
+
+  let onlineCount = 0;
+  let offlineCount = 0;
+  for (const item of results) {
+    if (item.status === 'online') onlineCount += 1;
+    else offlineCount += 1;
+  }
+
+  const report: TvChannelProbeReport = {
+    probedAt: Date.now(),
+    durationMs: Math.max(0, Date.now() - startedAt),
+    totalChannels: channels.length,
+    probedCount: results.length,
+    onlineCount,
+    offlineCount,
+    truncated: channels.length > targetChannels.length,
+    channels: results,
+  };
+
+  if (tvProbeReportCache.size >= 50 && !tvProbeReportCache.has(cacheKey)) {
+    const oldest = tvProbeReportCache.keys().next().value;
+    if (oldest) tvProbeReportCache.delete(oldest);
+  }
+  tvProbeReportCache.set(cacheKey, { report, cachedAt: Date.now() });
+
+  return report;
 }
 
 /**
