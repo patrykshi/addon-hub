@@ -1,4 +1,5 @@
 import type { CatalogDisplayMode, CatalogRule } from './config.ts';
+import { isTvCatalog, isTvCatalogRule } from './tvM3uShared.ts';
 
 export interface CatalogDuplicateMatch {
   addonUrl: string;
@@ -468,6 +469,7 @@ export function buildSmartCatalogPlan(
   const deadProposals: SmartCatalogShelfProposal[] = [];
 
   for (const input of inputs) {
+    if (isTvCatalog(input.type, input.id, input.defaultName)) continue;
     const scan = scanByKey.get(input.key);
     const sem = analyzeCatalogSemantics(input.type, input.defaultName);
     if (scan && scan.recommendedAction === 'dead') {
@@ -691,6 +693,7 @@ export function countResolvedCatalogShelves(rules?: CatalogRule[]): {
   let singleSearch = 0;
 
   for (const rule of rules) {
+    if (isTvCatalogRule(rule)) continue;
     const cleanGroup = rule.mergeGroup?.trim();
     if (cleanGroup) {
       const key = `${rule.type.toLowerCase()}::${cleanGroup.toLowerCase()}`;

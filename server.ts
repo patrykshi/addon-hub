@@ -3,12 +3,17 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import axios, { type AxiosResponse } from 'axios';
 import compression from 'compression';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
-import { decodeConfigBase64Url } from './src/core/config.ts';
+import {
+  STREMIO_CLIENT_HEADERS,
+  decodeConfigBase64Url,
+  type StreamHubConfig,
+} from './src/core/config.ts';
 import {
   buildCatalogExtraSegment,
   clearCatalogCache,
@@ -28,6 +33,16 @@ import {
   type FirebaseClientConfig,
 } from './src/core/profileStore.ts';
 import { probeAddonManifest, probeManyAddonManifests } from './src/core/probe.ts';
+import { sharedHttpAgent, sharedHttpsAgent } from './src/core/streamCache.ts';
+import {
+  clearTvM3uCache,
+  collectTvChannelsForConfig,
+  generateM3uPlaylistForConfig,
+  resolveLiveTvStream,
+  rewriteHlsManifestUrls,
+  verifyPublicDnsHost,
+} from './src/core/tvM3u.ts';
+import { decodeTvChannelId } from './src/core/tvM3uShared.ts';
 
 dotenv.config();
 
@@ -106,6 +121,27 @@ function setStremioJsonHeaders(res: Response): void {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', '*');
   res.setHeader('Cache-Control', 'no-store');
+}
+
+function setM3uHeaders(res: Response, asDownload = false): void {
+  res.setHeader('Content-Type', 'audio/x-mpegurl; charset=utf-8');
+  res.setHeader(
+    'Content-Disposition',
+    `${asDownload ? 'attachment' : 'inline'}; filename="streamhub-tv.m3u"`,
+  );
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader('Cache-Control', 'no-store');
+}
+
+function resolveRequestBaseOrigin(req: Request): string {
+  const host = req.get('host')?.trim();
+  if (host && !/[\r\n\s/\\]/.test(host)) {
+    const proto = req.protocol === 'https' ? 'https' : 'http';
+    return `${proto}://${host}`;
+  }
+  return normalizeBaseUrl(process.env.PUBLIC_URL) || `http://localhost:${PORT}`;
 }
 
 async function createServer() {
@@ -311,6 +347,242 @@ async function createServer() {
   app.get('/stream/:type/:id', handleStreamRequest);
   app.get('/:config/stream/:type/:id', handleStreamRequest);
 
+  // =========================================================================
+  // Canais de TV -> Lista M3U Dinâmica & Playback sob Demanda
+  // =========================================================================
+
+  const resolveConfigAndPrefixFromReq = async (
+    req: Request,
+    mode: 'profile' | 'stateless',
+  ): Promise<{ config: StreamHubConfig | null; routePrefix: string }> => {
+    if (mode === 'profile') {
+      const profileId = typeof req.params.profileId === 'string' ? req.params.profileId.trim() : '';
+      if (!isValidProfileId(profileId)) {
+        return { config: null, routePrefix: '' };
+      }
+      const cfg = await fetchProfileConfigFromFirestore(profileId, firebaseClientConfig);
+      return { config: cfg, routePrefix: `/p/${profileId}` };
+    }
+
+    const effectiveConfig = resolveEffectiveConfigParam(req.params.config);
+    const config = decodeConfigBase64Url(effectiveConfig);
+    const routePrefix = typeof req.params.config === 'string' && req.params.config.trim()
+      ? `/${req.params.config.trim()}`
+      : '';
+    return { config, routePrefix };
+  };
+
+  const createM3uPlaylistHandler = (mode: 'profile' | 'stateless') => async (req: Request, res: Response) => {
+    const asDownload = req.query.download === '1' || req.query.download === 'true';
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const useProxy = req.query.proxy === '1' || req.query.proxy === 'true';
+    setM3uHeaders(res, asDownload);
+
+    try {
+      const { config, routePrefix } = await resolveConfigAndPrefixFromReq(req, mode);
+      if (!config) {
+        res.status(200).send('#EXTM3U\n');
+        return;
+      }
+      const baseOrigin = resolveRequestBaseOrigin(req);
+      const { content } = await generateM3uPlaylistForConfig(config, baseOrigin, routePrefix, {
+        forceRefresh,
+        useProxy,
+      });
+      res.status(200).send(content);
+    } catch (error) {
+      console.error('[StreamHub Lite] M3U playlist error:', error);
+      res.status(200).send('#EXTM3U\n');
+    }
+  };
+
+  const createTvSummaryHandler = (mode: 'profile' | 'stateless') => async (req: Request, res: Response) => {
+    setStremioJsonHeaders(res);
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    try {
+      const { config, routePrefix } = await resolveConfigAndPrefixFromReq(req, mode);
+      if (!config) {
+        res.status(404).json({ error: 'Configuração ou perfil não encontrado.' });
+        return;
+      }
+      const { summary } = await collectTvChannelsForConfig(config, routePrefix, forceRefresh);
+      res.status(200).json(summary);
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao listar canais de TV.',
+      });
+    }
+  };
+
+  const createLiveTvPlayHandler = (mode: 'profile' | 'stateless') => async (req: Request, res: Response) => {
+    const rawAddonIdx = typeof req.params.addonIndex === 'string' ? req.params.addonIndex : '';
+    const addonIndex = Number.parseInt(rawAddonIdx, 10);
+    const type = typeof req.params.type === 'string' ? req.params.type.trim() : 'tv';
+    const encodedId = typeof req.params.encodedId === 'string' ? req.params.encodedId : '';
+    const channelId = decodeTvChannelId(encodedId);
+    const useProxy = req.query.proxy === '1' || req.query.proxy === 'true';
+    const rawStreamIdx = typeof req.query.stream === 'string' ? Number.parseInt(req.query.stream, 10) : undefined;
+    const preferredStreamIdx = Number.isInteger(rawStreamIdx) ? rawStreamIdx : undefined;
+
+    if (!Number.isInteger(addonIndex) || addonIndex < 0 || !channelId || !type) {
+      res.status(400).send('Canal inválido.');
+      return;
+    }
+
+    try {
+      const { config } = await resolveConfigAndPrefixFromReq(req, mode);
+      if (!config || addonIndex >= config.addons.length) {
+        res.status(404).send('Addon não encontrado na configuração.');
+        return;
+      }
+
+      const addon = config.addons[addonIndex];
+      const resolved = await resolveLiveTvStream(addon, type, channelId, preferredStreamIdx);
+      if (!resolved) {
+        res.status(404).send('Nenhum stream HTTP/HLS disponível para este canal.');
+        return;
+      }
+
+      const isPublicSafe = await verifyPublicDnsHost(resolved.url);
+      if (!isPublicSafe) {
+        res.status(403).send('Endereço de stream bloqueado por segurança.');
+        return;
+      }
+
+      if (!useProxy) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.redirect(302, resolved.url);
+        return;
+      }
+
+      const upstreamHeaders: Record<string, string> = {
+        'User-Agent': STREMIO_CLIENT_HEADERS['User-Agent'],
+        ...(resolved.proxyHeaders || {}),
+      };
+      if (typeof req.headers.range === 'string' && /^bytes=\d*-\d*$/i.test(req.headers.range.trim())) {
+        upstreamHeaders.Range = req.headers.range.trim();
+      }
+
+      const controller = new AbortController();
+      req.on('close', () => controller.abort());
+
+      let currentTargetUrl = resolved.url;
+      let upstreamRes: AxiosResponse<NodeJS.ReadableStream> | null = null;
+
+      for (let hop = 0; hop <= 3; hop += 1) {
+        const hopRes = await axios.get<NodeJS.ReadableStream>(currentTargetUrl, {
+          headers: upstreamHeaders,
+          responseType: 'stream',
+          timeout: 12000,
+          maxRedirects: 0,
+          signal: controller.signal,
+          httpAgent: sharedHttpAgent,
+          httpsAgent: sharedHttpsAgent,
+          validateStatus: (status) => status >= 200 && status < 400,
+        });
+
+        if (
+          hopRes.status >= 300 &&
+          hopRes.status < 400 &&
+          typeof hopRes.headers.location === 'string' &&
+          hopRes.headers.location.trim()
+        ) {
+          const hopStream = hopRes.data as NodeJS.ReadableStream & { destroy?: () => void };
+          hopStream.destroy?.();
+          if (hop === 3) {
+            res.status(502).send('Muitos redirecionamentos no stream.');
+            return;
+          }
+          const nextUrl = new URL(hopRes.headers.location.trim(), currentTargetUrl).toString();
+          const nextSafe = await verifyPublicDnsHost(nextUrl);
+          if (!nextSafe) {
+            res.status(403).send('Redirecionamento bloqueado por segurança.');
+            return;
+          }
+          currentTargetUrl = nextUrl;
+          continue;
+        }
+
+        upstreamRes = hopRes;
+        break;
+      }
+
+      if (!upstreamRes) {
+        res.status(502).send('Falha ao abrir stream do canal.');
+        return;
+      }
+
+      const finalUrl = currentTargetUrl;
+
+      const contentType = String(upstreamRes.headers['content-type'] || '').toLowerCase();
+      const isHlsPlaylist =
+        contentType.includes('mpegurl') || /\.m3u8(\?|$)/i.test(finalUrl);
+
+      if (isHlsPlaylist) {
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        const maxPlaylistBytes = 2 * 1024 * 1024;
+        const hlsStream = upstreamRes.data as NodeJS.ReadableStream & { destroy?: () => void };
+        await new Promise<void>((resolvePromise, rejectPromise) => {
+          hlsStream.on('data', (chunk: Buffer) => {
+            totalBytes += chunk.length;
+            if (totalBytes > maxPlaylistBytes) {
+              hlsStream.destroy?.();
+              rejectPromise(new Error('Playlist HLS excedeu o limite permitido.'));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          hlsStream.on('end', () => resolvePromise());
+          hlsStream.on('error', (err: Error) => rejectPromise(err));
+        });
+
+        const rawText = Buffer.concat(chunks).toString('utf-8');
+        const rewritten = rewriteHlsManifestUrls(rawText, finalUrl);
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(200).send(rewritten);
+        return;
+      }
+
+      res.status(upstreamRes.status);
+      if (upstreamRes.headers['content-type']) {
+        res.setHeader('Content-Type', String(upstreamRes.headers['content-type']));
+      }
+      if (upstreamRes.headers['content-length']) {
+        res.setHeader('Content-Length', String(upstreamRes.headers['content-length']));
+      }
+      if (upstreamRes.headers['content-range']) {
+        res.setHeader('Content-Range', String(upstreamRes.headers['content-range']));
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      upstreamRes.data.pipe(res);
+    } catch (error) {
+      if (!res.headersSent) {
+        console.error('[StreamHub Lite] Live TV play error:', error);
+        res.status(502).send('Falha ao resolver stream do canal.');
+      }
+    }
+  };
+
+  const handleProfileM3u = createM3uPlaylistHandler('profile');
+  const handleStatelessM3u = createM3uPlaylistHandler('stateless');
+  app.get(['/p/:profileId/playlist.m3u', '/p/:profileId/tv.m3u'], handleProfileM3u);
+  app.get(['/playlist.m3u', '/tv.m3u', '/:config/playlist.m3u', '/:config/tv.m3u'], handleStatelessM3u);
+
+  const handleProfileTvSummary = createTvSummaryHandler('profile');
+  const handleStatelessTvSummary = createTvSummaryHandler('stateless');
+  app.get('/p/:profileId/tv-summary.json', handleProfileTvSummary);
+  app.get(['/tv-summary.json', '/:config/tv-summary.json'], handleStatelessTvSummary);
+
+  const handleProfileTvPlay = createLiveTvPlayHandler('profile');
+  const handleStatelessTvPlay = createLiveTvPlayHandler('stateless');
+  app.get('/p/:profileId/tv/play/:addonIndex/:type/:encodedId', handleProfileTvPlay);
+  app.get(
+    ['/tv/play/:addonIndex/:type/:encodedId', '/:config/tv/play/:addonIndex/:type/:encodedId'],
+    handleStatelessTvPlay,
+  );
+
   app.get('/api/health', (_req: Request, res: Response) => {
     setStremioJsonHeaders(res);
     res.json({ status: 'ok', service: 'streamhub-lite' });
@@ -407,6 +679,7 @@ async function createServer() {
       globalProfileCache.invalidate(body.profileId);
       clearPipelineResponseCache();
       clearCatalogCache();
+      clearTvM3uCache();
     }
     res.json({ ok: true });
   });

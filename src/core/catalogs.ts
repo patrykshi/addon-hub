@@ -29,6 +29,7 @@ import {
   type SmartCatalogInput,
   type SmartCatalogShelfProposal,
 } from './catalogShared.ts';
+import { isTvCatalogRule } from './tvM3uShared.ts';
 
 export {
   analyzeCatalogSemantics,
@@ -126,6 +127,7 @@ export function resolveAllManifestCatalogRoutes(config: StreamHubConfig): Resolv
   const groupedIndices = new Map<string, number>();
 
   for (const rule of rules) {
+    if (isTvCatalogRule(rule)) continue;
     const cleanGroup = rule.mergeGroup?.trim();
     if (cleanGroup) {
       const groupKey = `${rule.type.toLowerCase()}::${cleanGroup.toLowerCase()}`;

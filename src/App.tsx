@@ -33,6 +33,7 @@ import {
 import { countResolvedCatalogShelves } from './core/catalogShared.ts';
 import { loadLocalDraft, saveLocalDraft } from './core/localDraft.ts';
 import type { ManifestProbeResult } from './core/probe.ts';
+import { isTvCatalog } from './core/tvM3uShared.ts';
 import { auth, googleProvider } from './firebase.ts';
 import {
   deleteCloudProfile,
@@ -660,14 +661,29 @@ export default function App() {
     (addon) => probeMap[addon.url]?.status === 'checking',
   ).length;
 
-  const discoveredCatalogsCount = useMemo(() => {
-    const keys = new Set<string>();
+  const { discoveredCatalogsCount, detectedTvCatalogs } = useMemo(() => {
+    const vodKeys = new Set<string>();
+    const tvKeys = new Set<string>();
+    const tvSources: Array<{ addonName: string; catalogName: string }> = [];
+
     for (const addon of config.addons) {
       for (const cat of probeMap[addon.url]?.catalogs || []) {
-        keys.add(`${addon.url}::${cat.type}::${cat.id}`);
+        const key = `${addon.url}::${cat.type}::${cat.id}`;
+        if (isTvCatalog(cat.type, cat.id, cat.name)) {
+          if (!tvKeys.has(key)) {
+            tvKeys.add(key);
+            tvSources.push({ addonName: addon.name, catalogName: cat.name || cat.id });
+          }
+        } else {
+          vodKeys.add(key);
+        }
       }
     }
-    return keys.size;
+
+    return {
+      discoveredCatalogsCount: vodKeys.size,
+      detectedTvCatalogs: tvSources,
+    };
   }, [config.addons, probeMap]);
 
   const shelfCounts = useMemo(
@@ -687,12 +703,16 @@ export default function App() {
             ? `${activeAddonsCount}/${config.addons.length} ativos`
             : `${config.addons.length} ${config.addons.length === 1 ? 'ativo' : 'ativos'}`;
 
+    const tvSuffix =
+      detectedTvCatalogs.length > 0 ? ` · ${detectedTvCatalogs.length} TV→M3U` : '';
     const catalogSummary =
       activeCatalogsCount > 0
-        ? `${activeCatalogsCount} ${activeCatalogsCount === 1 ? 'prateleira' : 'prateleiras'} · ${homeCatalogsCount} Home`
+        ? `${activeCatalogsCount} ${activeCatalogsCount === 1 ? 'prateleira' : 'prateleiras'} · ${homeCatalogsCount} Home${tvSuffix}`
         : discoveredCatalogsCount > 0
-          ? `${discoveredCatalogsCount} descobertos`
-          : 'Opcional';
+          ? `${discoveredCatalogsCount} descobertos${tvSuffix}`
+          : detectedTvCatalogs.length > 0
+            ? `${detectedTvCatalogs.length} TV→M3U`
+            : 'Opcional';
 
     const profileSummary = !user
       ? 'Rascunho local'
@@ -771,6 +791,7 @@ export default function App() {
     checkingAddonsCount,
     config.addons.length,
     config.resolutions.length,
+    detectedTvCatalogs.length,
     discoveredCatalogsCount,
     generatedEncoded,
     hasUnsavedProfileChanges,
@@ -989,6 +1010,13 @@ export default function App() {
                   config={config}
                   onChange={setConfig}
                   defaultExpanded
+                  onGoToM3u={() => {
+                    if (!activeProfileId && !generatedEncoded && config.addons.length > 0) {
+                      handleGenerate();
+                    } else {
+                      setActiveStep('deploy');
+                    }
+                  }}
                 />
               )}
 
@@ -1026,6 +1054,8 @@ export default function App() {
                   activeProfileId={activeProfileId}
                   activeProfileName={activeSavedProfile?.name || profileNameInput}
                   hasAddons={config.addons.length > 0}
+                  tvCatalogsCount={detectedTvCatalogs.length}
+                  tvCatalogSources={detectedTvCatalogs}
                   validationError={validationError}
                   onGenerate={handleGenerate}
                   onGoToAddons={() => setActiveStep('addons')}

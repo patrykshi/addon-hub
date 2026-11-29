@@ -1,13 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Check, Copy, ExternalLink, Play, RefreshCw } from 'lucide-react';
+import { ArrowLeft, Check, Copy, Download, ExternalLink, Play, RefreshCw, Tv } from 'lucide-react';
 import type { StremioStream } from '../core/matcher.ts';
 import type { AddonFetchDiagnostic } from '../core/pipeline.ts';
+import type { TvM3uSummary } from '../core/tvM3uShared.ts';
 
 interface LinkOutputPanelProps {
   encodedConfig: string | null;
   activeProfileId: string | null;
   activeProfileName?: string;
   hasAddons: boolean;
+  tvCatalogsCount?: number;
+  tvCatalogSources?: Array<{ addonName: string; catalogName: string }>;
   validationError: string;
   onGenerate: () => void;
   onGoToAddons?: () => void;
@@ -41,6 +44,8 @@ export const LinkOutputPanel: React.FC<LinkOutputPanelProps> = ({
   activeProfileId,
   activeProfileName,
   hasAddons,
+  tvCatalogsCount = 0,
+  tvCatalogSources = [],
   validationError,
   onGenerate,
   onGoToAddons,
@@ -51,6 +56,11 @@ export const LinkOutputPanel: React.FC<LinkOutputPanelProps> = ({
     activeProfileId ? 'profile' : 'stateless',
   );
   const [copied, setCopied] = useState(false);
+  const [copiedM3u, setCopiedM3u] = useState(false);
+  const [m3uProxyMode, setM3uProxyMode] = useState(false);
+  const [tvSummaryLoading, setTvSummaryLoading] = useState(false);
+  const [tvSummary, setTvSummary] = useState<TvM3uSummary | null>(null);
+  const [tvSummaryError, setTvSummaryError] = useState('');
   const [testType, setTestType] = useState<'movie' | 'series'>('movie');
   const [testId, setTestId] = useState('tt0137523');
   const [testLoading, setTestLoading] = useState(false);
@@ -140,25 +150,81 @@ export const LinkOutputPanel: React.FC<LinkOutputPanelProps> = ({
       ? `/${encodedConfig}/configure`
       : '';
 
+  const m3uBaseUrl = usingProfileLink && activeProfileId
+    ? `${effectiveOrigin}/p/${activeProfileId}/playlist.m3u`
+    : encodedConfig
+      ? `${effectiveOrigin}/${encodedConfig}/playlist.m3u`
+      : '';
+
+  const m3uHttpUrl = m3uBaseUrl
+    ? m3uProxyMode
+      ? `${m3uBaseUrl}?proxy=1`
+      : m3uBaseUrl
+    : '';
+
+  const m3uDownloadUrl = m3uBaseUrl
+    ? `${m3uBaseUrl}?download=1${m3uProxyMode ? '&proxy=1' : ''}`
+    : '';
+
+  const tvSummaryPath = usingProfileLink && activeProfileId
+    ? `/p/${activeProfileId}/tv-summary.json`
+    : encodedConfig
+      ? `/${encodedConfig}/tv-summary.json`
+      : '';
+
   const hasReadyOutput = Boolean(manifestHttpUrl);
 
-  const handleCopy = async () => {
-    if (!manifestHttpUrl) return;
+  const copyTextWithFallback = async (value: string, onSuccess: () => void) => {
+    if (!value) return;
     try {
-      await navigator.clipboard.writeText(manifestHttpUrl);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2500);
+      await navigator.clipboard.writeText(value);
+      onSuccess();
     } catch {
       const textarea = document.createElement('textarea');
-      textarea.value = manifestHttpUrl;
+      textarea.value = value;
       textarea.style.position = 'fixed';
       textarea.style.opacity = '0';
       document.body.appendChild(textarea);
       textarea.select();
       document.execCommand('copy');
       document.body.removeChild(textarea);
+      onSuccess();
+    }
+  };
+
+  const handleCopy = async () => {
+    await copyTextWithFallback(manifestHttpUrl, () => {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2500);
+    });
+  };
+
+  const handleCopyM3u = async () => {
+    await copyTextWithFallback(m3uHttpUrl, () => {
+      setCopiedM3u(true);
+      window.setTimeout(() => setCopiedM3u(false), 2500);
+    });
+  };
+
+  const handleInspectTvChannels = async (forceRefresh = false) => {
+    if (!tvSummaryPath) return;
+    setTvSummaryLoading(true);
+    setTvSummaryError('');
+    try {
+      const url = forceRefresh ? `${tvSummaryPath}?refresh=1` : tvSummaryPath;
+      const response = await fetch(url);
+      const data = (await response.json()) as TvM3uSummary & { error?: string };
+      if (!response.ok || data.error) {
+        setTvSummaryError(data.error || 'Falha ao consultar canais de TV.');
+      } else {
+        setTvSummary(data);
+      }
+    } catch (err) {
+      setTvSummaryError(
+        err instanceof Error ? err.message : 'Erro de rede ao consultar canais de TV.',
+      );
+    } finally {
+      setTvSummaryLoading(false);
     }
   };
 
@@ -523,6 +589,190 @@ export const LinkOutputPanel: React.FC<LinkOutputPanelProps> = ({
                             {stream.title.split('\n')[0]}
                           </p>
                         )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Lista M3U de Canais de TV (IPTV) — conversão automática dos addons de TV */}
+          <div className="space-y-4 border-t border-white/[0.07] pt-5 lg:col-span-12">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <Tv className="h-4 w-4 text-blue-400 shrink-0" aria-hidden="true" />
+                  <h3 className="text-sm font-semibold text-white">
+                    Lista M3U de Canais de TV (IPTV)
+                  </h3>
+                </div>
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  {tvCatalogsCount > 0 ? (
+                    <>
+                      <span className="font-medium text-emerald-300 tabular-nums">
+                        {tvCatalogsCount}{' '}
+                        {tvCatalogsCount === 1
+                          ? 'catálogo de TV convertido'
+                          : 'catálogos de TV convertidos'}
+                      </span>
+                      <span aria-hidden="true" className="mx-1.5 text-slate-600">·</span>
+                      <span>Catálogos de TV desativados automaticamente no Stremio</span>
+                      {tvCatalogSources.length > 0 && (
+                        <>
+                          <span aria-hidden="true" className="mx-1.5 text-slate-600">·</span>
+                          <span className="text-slate-300">
+                            {tvCatalogSources
+                              .slice(0, 4)
+                              .map((s) => `${s.addonName} (${s.catalogName})`)
+                              .join(', ')}
+                            {tvCatalogSources.length > 4
+                              ? ` +${tvCatalogSources.length - 4}`
+                              : ''}
+                          </span>
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    'Qualquer addon com canais de TV tem o catálogo de TV desativado no Stremio e seus canais convertidos automaticamente nesta lista M3U.'
+                  )}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                disabled={tvSummaryLoading}
+                onClick={() => void handleInspectTvChannels(Boolean(tvSummary))}
+                className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#161E2E] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:border-blue-500/40 hover:text-white disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 shrink-0 ${tvSummaryLoading ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>
+                  {tvSummaryLoading
+                    ? 'Carregando canais...'
+                    : tvSummary
+                      ? 'Atualizar canais'
+                      : 'Inspecionar canais'}
+                </span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-12 lg:items-end">
+              <div className="lg:col-span-7">
+                <label
+                  htmlFor="generated-m3u-url"
+                  className="block text-xs font-medium text-slate-300 mb-1.5"
+                >
+                  URL da Lista M3U (TiviMate, VLC, Kodi, IPTV Smarters)
+                </label>
+                <input
+                  id="generated-m3u-url"
+                  type="text"
+                  readOnly
+                  value={m3uHttpUrl}
+                  onFocus={(e) => e.currentTarget.select()}
+                  className="w-full min-h-[42px] rounded-lg border border-white/[0.1] bg-[#0B0F17] px-3.5 py-2 font-mono text-xs text-emerald-300 focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 lg:col-span-5">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyM3u()}
+                  className={`flex min-h-[42px] items-center justify-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                    copiedM3u
+                      ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                      : 'border-white/[0.12] bg-[#161E2E] text-slate-100 hover:border-white/25 hover:bg-[#1C263B]'
+                  }`}
+                >
+                  {copiedM3u ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>M3U Copiada!</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>Copiar URL M3U</span>
+                    </>
+                  )}
+                </button>
+
+                <a
+                  href={m3uDownloadUrl}
+                  download="streamhub-tv.m3u"
+                  className="flex min-h-[42px] items-center justify-center gap-2 rounded-lg border border-white/[0.12] bg-[#0B0F17] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-blue-500/40 hover:text-white transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                >
+                  <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Baixar .m3u</span>
+                </a>
+              </div>
+            </div>
+
+            <label className="inline-flex items-center gap-2 text-xs text-slate-400 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={m3uProxyMode}
+                onChange={(e) => setM3uProxyMode(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-white/20 bg-[#0B0F17] text-blue-600 focus:ring-blue-500"
+              />
+              <span>
+                Modo proxy de cabeçalhos (<code className="font-mono text-slate-300">?proxy=1</code>) — ative apenas se um canal exigir Referer/User-Agent no player IPTV.
+              </span>
+            </label>
+
+            {tvSummaryError && (
+              <p role="alert" className="text-xs text-red-400">
+                {tvSummaryError}
+              </p>
+            )}
+
+            {tvSummary && (
+              <div className="space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-slate-400 tabular-nums">
+                  <span className="font-medium text-slate-200">
+                    {tvSummary.totalChannels}{' '}
+                    {tvSummary.totalChannels === 1 ? 'canal na lista M3U' : 'canais na lista M3U'}
+                  </span>
+                  <span aria-hidden="true" className="text-slate-600">·</span>
+                  <span>
+                    {tvSummary.groups.length}{' '}
+                    {tvSummary.groups.length === 1 ? 'grupo' : 'grupos'}
+                  </span>
+                  <span aria-hidden="true" className="text-slate-600">·</span>
+                  <span className="font-mono text-slate-300">{tvSummary.durationMs} ms</span>
+                </div>
+
+                {tvSummary.groups.length > 0 && (
+                  <p className="text-[11px] text-slate-400 tabular-nums">
+                    Grupos:{' '}
+                    {tvSummary.groups
+                      .slice(0, 8)
+                      .map((g) => `${g.name} (${g.count})`)
+                      .join(' · ')}
+                    {tvSummary.groups.length > 8 ? ` · +${tvSummary.groups.length - 8} mais` : ''}
+                  </p>
+                )}
+
+                {tvSummary.sampleChannels.length === 0 ? (
+                  <p className="text-slate-500">
+                    Nenhum canal de TV encontrado nos addons configurados no momento.
+                  </p>
+                ) : (
+                  <ul className="max-h-40 overflow-y-auto divide-y divide-white/[0.06] rounded-lg border border-white/[0.07] bg-[#0B0F17]">
+                    {tvSummary.sampleChannels.map((ch, idx) => (
+                      <li
+                        key={`${ch.addonName}-${ch.name}-${idx}`}
+                        className="flex items-center justify-between gap-3 px-3 py-2 text-[11px]"
+                      >
+                        <span className="truncate font-medium text-slate-200">{ch.name}</span>
+                        <span className="shrink-0 text-slate-400">
+                          {ch.group}
+                          <span aria-hidden="true" className="mx-1.5 text-slate-600">·</span>
+                          <span className="text-slate-500">{ch.addonName}</span>
+                        </span>
                       </li>
                     ))}
                   </ul>

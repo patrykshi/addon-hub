@@ -11,6 +11,7 @@ import {
   ScanSearch,
   Sparkles,
   Trash2,
+  Tv,
   Unlink2,
   X,
 } from 'lucide-react';
@@ -31,6 +32,7 @@ import {
   type CatalogScanReport,
   type SmartCatalogInput,
 } from '../core/catalogShared.ts';
+import { isTvCatalog } from '../core/tvM3uShared.ts';
 import type { AddonProbeState } from './AddonManager.tsx';
 
 interface CatalogManagerProps {
@@ -39,6 +41,7 @@ interface CatalogManagerProps {
   config: StreamHubConfig;
   onChange: (updater: (prev: StreamHubConfig) => StreamHubConfig) => void;
   defaultExpanded?: boolean;
+  onGoToM3u?: () => void;
 }
 
 interface DiscoveredCatalogItem extends SmartCatalogInput {
@@ -82,6 +85,7 @@ export const CatalogManager: React.FC<CatalogManagerProps> = ({
   config,
   onChange,
   defaultExpanded = true,
+  onGoToM3u,
 }) => {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [viewMode, setViewMode] = useState<ViewMode>('shelves');
@@ -101,7 +105,10 @@ export const CatalogManager: React.FC<CatalogManagerProps> = ({
   const savedRules = config.catalogs || [];
   const pageSize = config.catalogPageSize ?? DEFAULT_CATALOG_PAGE_SIZE;
 
-  const discoveredList = useMemo<DiscoveredCatalogItem[]>(() => {
+  const { discoveredList, discoveredTvCatalogs } = useMemo<{
+    discoveredList: DiscoveredCatalogItem[];
+    discoveredTvCatalogs: Array<{ key: string; addonName: string; catalogName: string; type: string }>;
+  }>(() => {
     const addonNameByUrl = new Map<string, string>();
     for (const addon of addons) {
       addonNameByUrl.set(addon.url, addon.name);
@@ -109,10 +116,12 @@ export const CatalogManager: React.FC<CatalogManagerProps> = ({
 
     const ruleByKey = new Map<string, CatalogRule>();
     for (const rule of savedRules) {
+      if (isTvCatalog(rule.type, rule.id, rule.name)) continue;
       ruleByKey.set(makeCatalogItemKey(rule.addonUrl, rule.type, rule.id), rule);
     }
 
     const items: DiscoveredCatalogItem[] = [];
+    const tvCatalogs: Array<{ key: string; addonName: string; catalogName: string; type: string }> = [];
     const seenKeys = new Set<string>();
 
     for (const addon of addons) {
@@ -123,6 +132,17 @@ export const CatalogManager: React.FC<CatalogManagerProps> = ({
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
         const defaultName = cat.name || cat.id;
+
+        if (isTvCatalog(cat.type, cat.id, defaultName)) {
+          tvCatalogs.push({
+            key,
+            addonName: addon.name,
+            catalogName: cleanCatalogDisplayName(defaultName),
+            type: cat.type,
+          });
+          continue;
+        }
+
         const sem = analyzeCatalogSemantics(cat.type, defaultName);
         const rule = ruleByKey.get(key);
         items.push({
@@ -142,8 +162,9 @@ export const CatalogManager: React.FC<CatalogManagerProps> = ({
       }
     }
 
-    // Garante visibilidade para regras salvas caso algum addon ainda não tenha terminado o probe
+    // Garante visibilidade para regras salvas VOD caso algum addon ainda não tenha terminado o probe
     for (const rule of savedRules) {
+      if (isTvCatalog(rule.type, rule.id, rule.name)) continue;
       const key = makeCatalogItemKey(rule.addonUrl, rule.type, rule.id);
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
@@ -165,7 +186,7 @@ export const CatalogManager: React.FC<CatalogManagerProps> = ({
       });
     }
 
-    return items;
+    return { discoveredList: items, discoveredTvCatalogs: tvCatalogs };
   }, [addons, probeMap, savedRules]);
 
   const discoveredByKey = useMemo(() => {
@@ -804,15 +825,53 @@ export const CatalogManager: React.FC<CatalogManagerProps> = ({
         </div>
       )}
 
+      {discoveredTvCatalogs.length > 0 && (
+        <div className="mt-3.5 flex flex-col gap-2.5 rounded-lg border border-blue-500/25 bg-blue-500/[0.06] px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-xs font-medium text-blue-200">
+              <Tv className="h-3.5 w-3.5 text-blue-400 shrink-0" aria-hidden="true" />
+              <span>
+                {discoveredTvCatalogs.length}{' '}
+                {discoveredTvCatalogs.length === 1
+                  ? 'catálogo de TV desativado no Stremio e convertido para M3U'
+                  : 'catálogos de TV desativados no Stremio e convertidos para M3U'}
+              </span>
+            </div>
+            <p className="mt-1 truncate text-[11px] text-slate-400">
+              {discoveredTvCatalogs
+                .slice(0, 5)
+                .map((item) => `${item.addonName} (${item.catalogName})`)
+                .join(' · ')}
+              {discoveredTvCatalogs.length > 5
+                ? ` · +${discoveredTvCatalogs.length - 5} mais`
+                : ''}
+            </p>
+          </div>
+          {onGoToM3u && (
+            <button
+              type="button"
+              onClick={onGoToM3u}
+              className="inline-flex min-h-[36px] items-center justify-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-600/20 px-3 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-600 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span>Ver lista M3U</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {expanded && (
         <div className="mt-4 space-y-4 border-t border-white/[0.07] pt-4">
           {discoveredList.length === 0 ? (
             <div className="rounded-lg border border-dashed border-white/[0.1] bg-[#0B0F17] px-4 py-8 text-center">
               <p className="text-sm font-medium text-slate-300">
-                Nenhum catálogo detectado nos addons atuais
+                {discoveredTvCatalogs.length > 0
+                  ? 'Apenas catálogos de TV foram detectados nos addons atuais'
+                  : 'Nenhum catálogo detectado nos addons atuais'}
               </p>
               <p className="mt-1 text-xs text-slate-500 max-w-md mx-auto">
-                Adicione addons que expõem catálogos (como MediaFusion, Cinemeta ou catálogos brasileiros) na etapa Fontes para organizar e mesclar automaticamente aqui.
+                {discoveredTvCatalogs.length > 0
+                  ? 'Os catálogos de canais de TV foram desativados automaticamente no Stremio e convertidos para sua lista M3U na etapa Publicar & Testar.'
+                  : 'Adicione addons que expõem catálogos (como MediaFusion, Cinemeta ou catálogos brasileiros) na etapa Fontes para organizar e mesclar automaticamente aqui.'}
               </p>
             </div>
           ) : (
