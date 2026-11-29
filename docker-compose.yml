@@ -15,6 +15,7 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=3000
+      - NODE_OPTIONS=--dns-result-order=ipv4first
       - TZ=America/Sao_Paulo
       - TMDB_API_KEY=${TMDB_API_KEY:-}
       - PUBLIC_URL=${PUBLIC_URL:-}

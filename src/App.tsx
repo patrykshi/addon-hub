@@ -1,4 +1,11 @@
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  getRedirectResult,
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import { ArrowLeft, ArrowRight } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AccountProfilesBar } from './components/AccountProfilesBar.tsx';
@@ -280,12 +287,31 @@ export default function App() {
 
   // Sincronização Firebase Auth + Perfis Salvos
   useEffect(() => {
+    let active = true;
     let unsubscribeProfiles: (() => void) | undefined;
+
+    void getRedirectResult(auth)
+      .then((result) => {
+        if (active && result?.user) {
+          setAuthError('');
+        }
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setAuthError(
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível concluir o login com Google.',
+        );
+        setActiveStep('profiles');
+      });
 
     const unsubscribeAuth = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
       setAuthLoading(false);
-      setAuthError('');
+      if (nextUser) {
+        setAuthError('');
+      }
 
       if (unsubscribeProfiles) {
         unsubscribeProfiles();
@@ -343,6 +369,7 @@ export default function App() {
     });
 
     return () => {
+      active = false;
       unsubscribeAuth();
       if (unsubscribeProfiles) unsubscribeProfiles();
     };
@@ -385,11 +412,38 @@ export default function App() {
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
+      const code =
+        typeof err === 'object' &&
+        err !== null &&
+        'code' in err &&
+        typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : undefined;
+
+      if (
+        code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment'
+      ) {
+        try {
+          await signInWithRedirect(auth, googleProvider);
+          return;
+        } catch (redirectErr) {
+          setAuthError(
+            redirectErr instanceof Error
+              ? redirectErr.message
+              : 'Não foi possível concluir o login com Google.',
+          );
+          setActiveStep('profiles');
+          return;
+        }
+      }
+
       setAuthError(
         err instanceof Error
           ? err.message
           : 'Não foi possível concluir o login com Google.',
       );
+      setActiveStep('profiles');
     }
   };
 
